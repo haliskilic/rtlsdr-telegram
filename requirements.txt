@@ -4,7 +4,7 @@ httpx>=0.24           # Telegram Bot API ve TLE indirme (ek bağımlılık gerek
 
 # --- Sinyal işleme / görselleştirme ---
 numpy>=1.22           # DSP, spektrum analizi
-scipy>=1.8            # (opsiyonel filtreler; yoksa temel işlevler çalışır)
+scipy>=1.8            # IQ alıcısı: süzgeçler, demodülasyon (zorunlu)
 matplotlib>=3.5       # spektrum şelale (waterfall) görüntüleri
 
 # --- Uydu geçiş hesabı ---

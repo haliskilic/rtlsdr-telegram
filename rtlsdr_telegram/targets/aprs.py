@@ -46,7 +46,7 @@ class APRSTarget(TargetBase):
         if not self.check_tools():
             return
         freq_hz = int(self.conf.get("freq_mhz", 144.8) * 1e6)
-        gain = self.conf.get("gain", "auto")
+        gain = self.sdr.tool_gain(self.conf.get("gain", "auto"), freq_hz, stop_event)
         rate = 22050
         rtl = self.sdr.rtl_fm_cmd(freq_hz, mode="fm", sample_rate=rate, resample=rate, gain=gain)
         mm = self.cfg.which("multimon-ng")

@@ -17,6 +17,7 @@ from .logging_setup import setup_logging
 from .storage import Storage
 from .sdr import SdrManager
 from .audio import AudioRecorder
+from .sdr.receiver import GainCalibrator
 from .transcription import Transcriber, TranscriptionWorker
 from .telegram import TelegramClient, TelegramError
 from .dispatcher import Dispatcher
@@ -72,6 +73,7 @@ class Application:
                                      proxy=cfg.get("telegram.proxy", ""))
         self.dispatcher = Dispatcher(cfg, self.storage, self.client, self.log.getChild("disp"))
         self.sdr = SdrManager(cfg, self.log.getChild("sdr"))
+        self.sdr.calibrator = GainCalibrator(self.sdr, self.log.getChild("gain"), self.storage)
         self.audio = AudioRecorder(cfg, self.sdr, self.log.getChild("audio"))
         self.transcriber = Transcriber(cfg, self.log.getChild("asr"))
         self.tworker = TranscriptionWorker(self.transcriber, self.dispatcher, self.storage,

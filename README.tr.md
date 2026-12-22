@@ -109,7 +109,7 @@ Kıyı Emniyet, kıyı emniyet, burası Mavi Marmara, kanal altıya geçiyorum.
 └ Özet              : ⚠️ EPIRB/ELT/PLB acil durum vericisi (406 MHz) — 406.028 MHz
 
 EPIRB/ELT/PLB acil durum vericisi (406 MHz)
-406 MHz bandında güçlü patlama tespit edildi. Bu bant yalnızca EPIRB (gemi), ELT (uçak) ve PLB (kişisel) acil durum vericilerine ayrılmıştır. Gerçek bir acil durum olabilir — doğrulayın ve gerekirse yetkilileri arayın (AKUB/112).
+406 MHz'de bir acil durum vericisinin mesajı alındı ve çözüldü (EPIRB = gemi, ELT = uçak, PLB = kişi). Arama kurtarma merkezine (Sahil Güvenlik 158, AFAD/112) bildirin.
 ```
 
 ### Spektrum — yeni sinyal (şelale görüntüsü ekli)
@@ -266,16 +266,28 @@ etkilemez; dispatcher gönderilemeyen mesajları Telegram erişilene kadar SQLit
 | 1 | Uçak ADS-B | 1090 MHz | readsb | slot özeti, yakın/alçak uyarıları, squawk 7500/7600/7700 alarmı |
 | 2 | ACARS / VDL2 | 131 / 136.9 MHz | acarsdec, dumpvdl2 | metin mesajları |
 | 3 | Gemi AIS | 161.975/162.025 MHz | AIS-catcher | slot özeti, yakın gemi uyarıları, AIS-SART alarmı |
-| 4 | Radyosonda | 400–406 MHz | rtl_power (+ radiosonde_auto_rx) | taşıyıcı adayları; auto_rx ile kalkış/patlama/düşüş |
+| 4 | Radyosonda | 400–406 MHz | IQ alıcı (+ radiosonde_auto_rx) | iki kez görülen sonda biçimli sinyaller; auto_rx ile kalkış/patlama/düşüş |
 | 5 | ISM sensörler | 433.92 / 868 MHz | rtl_433 | yeni cihazlar (toplu) |
 | 6 | APRS | 144.800 MHz | multimon-ng | konum, mesaj |
-| 7 | Acil vericiler | 406 / 121.5 MHz | rtl_power / rtl_fm | **öncelikli alarm**, 121.5 kaydı |
+| 7 | Acil vericiler | 406 / 121.5 MHz | IQ alıcı, yerleşik 406 çözücü | yalnızca geçerli BCH denetimi / ELT sireni sonrası **öncelikli alarm** |
 | 8 | GSM envanteri | 900/1800 MHz | gr-gsm | yalnız hücre kimlikleri (içerik yok) |
-| 9–12 | Ses: amatör, hava, deniz, CB/PMR | 144/430, 118–137, 156–162, 27/446 MHz | rtl_fm + VOX | kayıt + transkript |
+| 9–12 | Ses: amatör, hava, deniz, CB/PMR | 144/430, 118–137, 156–162, 27/446 MHz | IQ alıcı, SNR squelch, konuşma algılayıcı | kayıt + transkript |
 | 13 | Meteor-M | 137 MHz LRPT | SatDump | geçiş başına görüntü |
-| 14 | ISS | 145.800/145.825 MHz | rtl_fm / multimon-ng | ses, SSTV, paket |
+| 14 | ISS | 145.800/145.825 MHz | IQ alıcı / multimon-ng | ses, SSTV, paket |
 | 15 | Inmarsat STD-C/AERO | ~1.5 GHz | SatDump / JAERO | metin (L-bant anten + LNA gerekir; varsayılan kapalı) |
 | 16 | Spektrum gözcüsü | 24–1766 MHz | rtl_power | şelaleli anomaliler |
+
+## Sinyal kalitesi: bir kayıt nasıl kabul edilir
+
+Ses, acil durum ve ISS alımı `rtl_fm` yerine yerleşik IQ alıcısını kullanır (`rtlsdr_telegram/sdr/receiver.py`):
+
+1. **Ölçülen kazanç.** RTL-SDR 8 bittir; FM/TV vericilerinin yakınında sabit 40 dB kazanç alıcıyı doyurur ve boş kanalları parazitle doldurur. `gain: auto` bandı ölçer, doyurmayan en yüksek kazancı seçer (12 saat saklanır).
+2. **Bütün kanallar aynı anda.** 2 MHz'lik pencere FFT filtre bankasıyla ayrılır; herhangi bir kanaldaki yayın ilk hecesinden itibaren yakalanır.
+3. **Squelch, ses seviyesine değil RF sinyal/gürültü oranına bakar.** FM'de en yüksek ses, sinyal *yokken* çıkar.
+4. **Sınıflandırma.** Yalnızca konuşma bildirilir. Statik, boş taşıyıcı, ton, veri ve alıcının kendi saat harmonikleri (14,4 ve 24 MHz katları) elenir, nedeni günlüğe yazılır.
+5. **Temiz ses.** Tam taşıyıcı kayması düzeltmesi, de-emphasis, 300–3400 Hz süzgeç, hafif gürültü azaltma, seviye ayarı. Mesajlarda SNR ve kalite etiketi bulunur.
+
+Kullanılabilir bir metin için kabaca 14 dB SNR gerekir; 10 dB'de kelime hataları beklenir.
 
 ## Tek dongle zamanlaması
 

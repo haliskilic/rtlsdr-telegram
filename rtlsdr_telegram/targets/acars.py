@@ -59,7 +59,7 @@ class ACARSTarget(TargetBase):
         binary = self.cfg.which("acarsdec")
         conf = self.conf.get("acars", {})
         freqs = [f"{f:.3f}" for f in conf.get("freqs_mhz", [131.725])]
-        gain = conf.get("gain", "auto")
+        gain = self.sdr.tool_gain(conf.get("gain", "auto"), float(freqs[0]) * 1e6, stop_event)
         cmd = [binary, "-o", "4", "-e"]
         if not self.conf.get("include_uplinks", True):
             cmd.append("-A")
@@ -114,7 +114,7 @@ class ACARSTarget(TargetBase):
         binary = self.cfg.which("dumpvdl2")
         conf = self.conf.get("vdl2", {})
         freqs = [str(int(round(f * 1e6))) for f in conf.get("freqs_mhz", [136.975])]
-        gain = conf.get("gain", "auto")
+        gain = self.sdr.tool_gain(conf.get("gain", "auto"), float(freqs[0]), stop_event)
         cmd = [binary, "--rtlsdr", str(self.sdr.device_index), "--output", "decoded:json:file:path=-"]
         if not self.sdr.is_auto_gain(gain):
             cmd += ["--gain", str(gain)]

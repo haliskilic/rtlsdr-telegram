@@ -1,26 +1,23 @@
 """Target 7 — Distress beacons: 406 MHz (EPIRB/ELT/PLB) and 121.5 MHz.
 
-A detection raises a PRIORITY ALARM (jumps the queue, audible notification).
+An alarm jumps the queue with an audible notification, so it must be PROVEN, not
+guessed from signal strength:
+  - 406 MHz: the burst is demodulated and its BCH error check has to pass; the
+    message carries the beacon ID and country code (sdr/beacon406.py).
+  - 121.5 MHz: a sustained carrier AND the standard downward-swept ELT siren.
 
-Full COSPAS-SARSAT 406 decoding needs dedicated hardware/software; here a
-reliable ENERGY DETECTION is performed:
-  - 406.0–406.1 MHz: continuous narrow-band rtl_power sweep with per-bin max
-    hold; a burst clearly above the noise floor raises the alarm (406 beacons
-    transmit ~0.5 s every 50 s).
-  - 121.5 MHz: AM demodulation; a sustained strong level (ELT sweep tone)
-    raises the alarm and a short recording is attached for verification.
-
-Thresholds are deliberately high to limit false alarms and repeats are
-suppressed for a while. Note: receiving these bands is legal; transmitting on
-406 MHz is not.
+Beacons transmit every ~50 s and share the dongle with the other targets, so a
+short transmission can be missed: this is not a safety-of-life receiver.
 """
 from __future__ import annotations
 
 import threading
 import time
 
-from ..events import Category, Attachment, PRIO_EMERGENCY
+from ..events import Category, PRIO_EMERGENCY, PRIO_NORMAL
 from ..i18n import t
+from ..sdr.beacon406 import decode_burst
+from ..sdr.receiver import Channel, ChannelBank, run_bank
 from .base import TargetBase, audio_attachment
 
 
@@ -32,21 +29,21 @@ class EmergencyTarget(TargetBase):
     DEFAULTS = {
         "enabled": True, "priority": 0, "dwell_s": 35, "period_s": 240,
         "dwell_406_s": 25, "dwell_121_s": 10,
-        "gain": 40,
-        "watch_406": True, "band_406": [406.0, 406.1], "threshold_406_db": 15.0,
-        "watch_121_5": True, "freq_121_5_mhz": 121.5, "threshold_121_5_dbfs": -35.0,
-        "sustain_s": 2.0, "record_121_5": True, "suppress_repeat_s": 300,
+        "gain": "auto", "open_snr_db": 9.0,
+        "watch_406": True, "band_406": [406.0, 406.1],
+        "watch_121_5": True, "freq_121_5_mhz": 121.5,
+        "sustain_s": 3.0, "record_121_5": True, "suppress_repeat_s": 300,
     }
 
     def tools_available(self):
-        ok = self.sdr.bin_rtl_power is not None or self.sdr.bin_rtl_fm is not None
-        return ok, ("" if ok else "rtl_power/rtl_fm not found")
+        ok = self.sdr.bin_rtl_sdr is not None
+        return ok, ("" if ok else "rtl_sdr not found")
 
     def run_slot(self, stop_event: threading.Event, duration_s: float) -> None:
         tasks = []
-        if self.conf.get("watch_406", True) and self.sdr.bin_rtl_power:
+        if self.conf.get("watch_406", True):
             tasks.append("406")
-        if self.conf.get("watch_121_5", True) and self.sdr.bin_rtl_fm:
+        if self.conf.get("watch_121_5", True):
             tasks.append("121")
         if not tasks:
             return
@@ -66,132 +63,77 @@ class EmergencyTarget(TargetBase):
 
     # ------------------------------------------------------------- 406 MHz
     def _scan_406(self, stop_event, secs):
-        band = self.conf.get("band_406", [406.0, 406.1])
-        start, end = int(band[0] * 1e6), int(band[1] * 1e6)
-        thr = float(self.conf.get("threshold_406_db", 15.0))
-        rows = []
-
-        def on_line(line):
-            parts = [p.strip() for p in line.split(",")]
-            if len(parts) < 7:
-                return
-            try:
-                f_low = float(parts[2]); step = float(parts[4])
-                vals = [float(x) for x in parts[6:] if x]
-            except ValueError:
-                return
-            for i, v in enumerate(vals):
-                rows.append((f_low + i * step, v))
-
+        """Catch 0.44/0.52 s bursts anywhere in the band and decode them."""
+        lo, hi = self.conf.get("band_406", [406.0, 406.1])
+        chans = [Channel(f * 1000.0) for f in range(int(lo * 1000) + 5, int(hi * 1000) - 4, 2)]
+        center = (lo + hi) / 2 * 1e6 + 150_000
+        gain = self.audio.gain_for(center, self.conf.get("gain", "auto"), stop_event)
+        bank = ChannelBank(center, 960_000, chans, bw_hz=3000, open_db=float(self.conf.get("open_snr_db", 9)),
+                           close_db=5, hangover_s=0.08, preroll_s=0.1, max_segment_s=1.5, neighbour_hz=6000)
+        bursts = []
         try:
-            proc = self.sdr.power_scan(start, end, 2000, integration="1",
-                                       gain=self.conf.get("gain", 40), oneshot=False,
-                                       log_path=self.cfg.log_dir / "emerg406.log")
+            run_bank(self.sdr, bank, secs, stop_event, gain=gain, on_segment=bursts.append,
+                     logger=self.log, overtime_s=1)
         except Exception as e:
-            self.log_error(f"406 MHz sweep could not be started: {e}")
+            self.log_error(f"406 MHz capture failed: {e}")
             return
-        proc.on_line = on_line
-        deadline = time.time() + secs
-        try:
-            proc.start()
-            while time.time() < deadline and proc.running and not stop_event.is_set():
-                stop_event.wait(0.5)
-        finally:
-            proc.stop()
-            try:
-                self.sdr.mark_released()
-            except Exception:
-                pass
-        if not rows:
+        for b in bursts:
+            if b.truncated or not 0.3 <= b.open_s <= 0.75:
+                continue            # not a beacon burst
+            r = decode_burst(b.iq, b.rate)
+            f = b.channel.freq_hz / 1e6
+            if r is None:
+                self.log.info("406 MHz: %.2f s burst at %.3f MHz, SNR %.0f dB, not a valid beacon message",
+                              b.open_s, f, b.snr_db)
+                continue
+            self._beacon(r, f, b.snr_db)
+
+    def _beacon(self, r, freq_mhz, snr_db):
+        lines = [t("emerg.bch_ok"), f"{t('emerg.beacon_id')}: <code>{r.hex_id}</code>",
+                 f"{t('emerg.country')}: {r.country}"]
+        snr = t("common.snr", v=f"{snr_db:.0f}")
+        if r.self_test:
+            self.emit(self.make_event(t("evt.emerg_406_test"), summary=f"{r.hex_id} — {freq_mhz:.3f} MHz",
+                                      body="\n".join([t("emerg.test_note")] + lines), freq_mhz=freq_mhz,
+                                      signal=snr, signal_value=snr_db, priority=PRIO_NORMAL,
+                                      dedup_key=f"emerg-test-{r.hex_id}"))
             return
-        # per-bin max-hold so short bursts are not averaged away
-        peak_by_f: dict[float, float] = {}
-        for f, v in rows:
-            if v > peak_by_f.get(f, -999):
-                peak_by_f[f] = v
-        vals = sorted(peak_by_f.values())
-        med = vals[len(vals) // 2]
-        fpk, vpk = max(peak_by_f.items(), key=lambda x: x[1])
-        if vpk - med >= thr:
-            self._alarm("406", round(fpk / 1e6, 4), t("common.above_floor_peak", db=f"{vpk - med:.0f}"), vpk)
+        self._alarm("406", freq_mhz, snr, snr_db, key=f"406-{r.hex_id}", extra="\n".join(lines))
 
     # ----------------------------------------------------------- 121.5 MHz
     def _watch_121_5(self, stop_event, secs):
-        from ..audio import _rms_dbfs
-        from ..proc import ManagedProcess
-        freq = int(self.conf.get("freq_121_5_mhz", 121.5) * 1e6)
-        thr = float(self.conf.get("threshold_121_5_dbfs", -35.0))
-        sustain = float(self.conf.get("sustain_s", 2.0))
-        rate = 16000
-        cmd = self.sdr.rtl_fm_cmd(freq, mode="am", sample_rate=rate, resample=rate,
-                                  gain=self.conf.get("gain", 40))
-        proc = ManagedProcess(cmd, name="emerg121", text_stdout=False,
-                              log_path=self.cfg.log_dir / "emerg121.log")
-        try:
-            proc.start()
-        except Exception as e:
-            self.log_error(f"121.5 MHz watch could not be started: {e}")
+        freq = int(float(self.conf.get("freq_121_5_mhz", 121.5)) * 1e6)
+        segs = self.audio.record_window(
+            freq, secs, stop_event, mode="am", gain=self.conf.get("gain", "auto"), bw_hz=8000,
+            open_snr_db=float(self.conf.get("open_snr_db", 9)), hangover_s=1.0,
+            min_segment_s=float(self.conf.get("sustain_s", 3.0)), max_segment_s=30,
+            prefix="emerg121", accept="elt", overtime_s=10)
+        if not segs:
             return
-        bps = rate * 2
-        above = 0.0
-        deadline = time.time() + secs
-        try:
-            while time.time() < deadline and not stop_event.is_set():
-                block = proc.read_stdout_bytes(int(bps * 0.2), timeout=0.5)
-                if block == b"":
-                    break
-                if block is None:
-                    above = max(0.0, above - 0.2)
-                    if not proc.running:
-                        break
-                    continue
-                lvl = _rms_dbfs(block)
-                if lvl >= thr:
-                    above += 0.2
-                    if above >= sustain:
-                        proc.stop()
-                        self._alarm_121(freq, lvl, stop_event)
-                        return
-                else:
-                    above = max(0.0, above - 0.1)
-        finally:
-            proc.stop()
-            try:
-                self.sdr.mark_released()
-            except Exception:
-                pass
-
-    def _alarm_121(self, freq_hz, lvl, stop_event):
-        atts = []
-        dur = 0.0
-        if self.conf.get("record_121_5", True):
-            segs = self.audio.record_window(freq_hz, 10, stop_event, mode="am", audio_rate=16000,
-                                            threshold_dbfs=self.conf.get("threshold_121_5_dbfs", -35.0) - 5,
-                                            hangover_s=2.0, min_segment_s=0.5, max_segment_s=15,
-                                            gain=self.conf.get("gain", 40), prefix="emerg121",
-                                            require_dynamics=False)
-            for s in segs:
-                atts.append(audio_attachment(s.final_path, caption=t("emerg.caption_121")))
-                dur += s.duration_s
-        self._alarm("121", round(freq_hz / 1e6, 4), f"{lvl:.1f} dBFS", lvl, attachments=atts, duration=dur)
+        s = max(segs, key=lambda x: x.duration_s)
+        atts = [audio_attachment(s.final_path, caption=t("emerg.caption_121"))] if self.conf.get("record_121_5", True) else []
+        self._alarm("121", round(freq / 1e6, 4), t("common.snr", v=f"{s.snr_db:.0f}"), s.snr_db,
+                    attachments=atts, duration=s.duration_s)
 
     # ------------------------------------------------------------- alarm
-    def _alarm(self, kind: str, freq_mhz: float, signal_txt: str, sig_val, attachments=None, duration=None):
+    def _alarm(self, kind: str, freq_mhz: float, signal_txt: str, sig_val, attachments=None, duration=None,
+               key: str | None = None, extra: str = ""):
+        key = key or kind
         supp = float(self.conf.get("suppress_repeat_s", 300))
-        state = self.st.registry_get("emerg_beacon", kind)
+        state = self.st.registry_get("emerg_beacon", key)
         now = time.time()
         if state and now - state["last_seen"] < supp:
-            self.registry_touch("emerg_beacon", kind)
+            self.registry_touch("emerg_beacon", key)
             return
-        self.registry_touch("emerg_beacon", kind, {"freq": freq_mhz})
+        self.registry_touch("emerg_beacon", key, {"freq": freq_mhz})
         if kind == "406":
             etype, label, desc = t("evt.emerg_406"), t("emerg.label_406"), t("emerg.desc_406")
         else:
             etype, label, desc = t("evt.emerg_121"), t("emerg.label_121"), t("emerg.desc_121")
         ev = self.make_event(
             etype, summary=f"⚠️ {label} — {freq_mhz:.3f} MHz",
-            body=f"<b>{label}</b>\n{desc}", freq_mhz=freq_mhz,
+            body=f"<b>{label}</b>\n{desc}" + (f"\n{extra}" if extra else ""), freq_mhz=freq_mhz,
             signal=signal_txt, signal_value=sig_val, priority=PRIO_EMERGENCY,
             attachments=attachments or [], duration_s=duration,
-            dedup_key=f"emerg-{kind}-{int(now // supp)}")
+            dedup_key=f"emerg-{key}-{int(now // supp)}")
         self.emit(ev)

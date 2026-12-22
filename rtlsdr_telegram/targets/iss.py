@@ -31,7 +31,7 @@ class ISSTarget(TargetBase):
         "enabled": True, "priority": 2, "dwell_s": 0, "period_s": 0,
         "norad": 25544, "min_elevation": 15, "lookahead_h": 12,
         "mode": "voice", "voice_freq_mhz": 145.800, "aprs_freq_mhz": 145.825,
-        "gain": "auto", "threshold_dbfs": -42.0, "transcribe_language": "en",
+        "gain": "auto", "open_snr_db": 9.0, "transcribe_language": "en",
         "sstv_decoder_cmd": "",
     }
 
@@ -40,8 +40,8 @@ class ISSTarget(TargetBase):
         self.predictor = None
 
     def tools_available(self):
-        ok = self.sdr.bin_rtl_fm is not None
-        return ok, ("" if ok else "rtl_fm not found")
+        ok = self.sdr.bin_rtl_sdr is not None and self.sdr.bin_rtl_fm is not None
+        return ok, ("" if ok else "rtl_sdr/rtl_fm not found")
 
     def next_window(self, now: float):
         c = getattr(self, "_winc", None)
@@ -106,11 +106,10 @@ class ISSTarget(TargetBase):
     def _run_voice(self, stop_event, duration_s, p, sstv=False) -> bool:
         freq_hz = int(self.conf.get("voice_freq_mhz", 145.8) * 1e6)
         segs = self.audio.record_window(
-            freq_hz, duration_s, stop_event, mode="fm", audio_rate=16000,
-            threshold_dbfs=float(self.conf.get("threshold_dbfs", -42.0)),
-            hangover_s=3.0, min_segment_s=1.0, max_segment_s=max(60, p.duration_s),
-            gain=self.conf.get("gain", "auto"), channel="ISS 145.800", prefix="iss",
-            require_dynamics=False)
+            freq_hz, duration_s, stop_event, mode="fm", bw_hz=20000,   # +-3.4 kHz Doppler
+            hangover_s=3.0, min_segment_s=1.5, max_segment_s=max(60, p.duration_s),
+            open_snr_db=float(self.conf.get("open_snr_db", 9)), gain=self.conf.get("gain", "auto"),
+            channel="ISS 145.800", prefix="iss", accept="modulated", overtime_s=0)
         if not segs:
             return False
         for seg in segs:
@@ -119,13 +118,13 @@ class ISSTarget(TargetBase):
             for img in images:
                 atts.append(Attachment("photo", img, caption=t("iss.sstv_caption")))
             rec_id = self.st.add_recording(seg.start_utc.timestamp(), self.KEY, 145.800, "ISS",
-                                           seg.duration_s, seg.final_path, f"{seg.peak_dbfs:.1f} dBFS", None)
+                                           seg.duration_s, seg.final_path, t("common.snr", v=f"{seg.snr_db:.0f}"), None)
             ev = self.make_event(
                 t("evt.iss_sstv") if sstv else t("evt.iss_voice"),
                 summary=t("iss.summary", s=f"{seg.duration_s:.0f}", el=f"{p.max_elevation:.0f}")
                         + (t("iss.sstv_count", n=len(images)) if images else ""),
-                body=f"{t('iss.max_el')}: {p.max_elevation:.0f}°\n{t('iss.peak')}: {seg.peak_dbfs:.1f} dBFS",
-                freq_mhz=145.800, signal=t("common.peak_dbfs", v=f"{seg.peak_dbfs:.1f}"), signal_value=seg.peak_dbfs,
+                body=f"{t('iss.max_el')}: {p.max_elevation:.0f}°\n{t('voice.quality')}: {t('voice.q_' + seg.quality)}",
+                freq_mhz=145.800, signal=t("common.snr", v=f"{seg.snr_db:.0f}"), signal_value=seg.snr_db,
                 duration_s=seg.duration_s, attachments=atts, priority=self.priority, time_utc=seg.start_utc)
             ev.transcript_status = "pending"
             ev.transcription_language = self.conf.get("transcribe_language", "en")

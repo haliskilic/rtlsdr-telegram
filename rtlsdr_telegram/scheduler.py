@@ -322,10 +322,10 @@ class Scheduler:
                 recorder = self._recorder
                 freq_hz = int(req.freq_mhz * 1e6)
                 segs = recorder.record_window(freq_hz, req.seconds, self._slot_stop,
-                                              mode=req.mode, audio_rate=16000, threshold_dbfs=-46.0,
-                                              hangover_s=1.5, min_segment_s=0.5, max_segment_s=req.seconds,
-                                              gain=self.sdr.gain, channel=None, prefix="adhoc",
-                                              require_dynamics=False)
+                                              mode=req.mode, hangover_s=1.5, min_segment_s=0.5,
+                                              max_segment_s=req.seconds, gain="auto", prefix="adhoc",
+                                              open_snr_db=8.0, close_snr_db=5.0,
+                                              accept="modulated", overtime_s=5)
         except Exception as e:
             self.log.warning("ad-hoc scan error: %s", e)
             segs = []
@@ -341,7 +341,7 @@ class Scheduler:
         for seg in segs:
             ev = Event(_t("evt.adhoc"), Category.TARAMA, band=band, freq_mhz=req.freq_mhz,
                        summary=_t("adhoc.summary", band=band, s=f"{seg.duration_s:.0f}"),
-                       signal=_t("common.peak_dbfs", v=f"{seg.peak_dbfs:.1f}"), signal_value=seg.peak_dbfs,
+                       signal=_t("common.snr", v=f"{seg.snr_db:.0f}"), signal_value=seg.snr_db,
                        duration_s=seg.duration_s, priority=4,
                        attachments=[audio_attachment(seg.final_path, caption=band)])
             ev.transcript_status = "pending"

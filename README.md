@@ -112,7 +112,7 @@ Coast station, coast station, this is motor vessel Blue Marmara, switching to ch
 └ Summary   : ⚠️ EPIRB/ELT/PLB distress beacon (406 MHz) — 406.028 MHz
 
 EPIRB/ELT/PLB distress beacon (406 MHz)
-A strong burst was detected in the 406 MHz band, which is reserved exclusively for EPIRB (ship), ELT (aircraft) and PLB (personal) distress beacons. This may be a real emergency — verify and contact the authorities if appropriate.
+A distress beacon message was received and decoded on 406 MHz (EPIRB = ship, ELT = aircraft, PLB = person). Report it to the rescue coordination centre.
 ```
 
 ### Spectrum — new signal (waterfall image attached)
@@ -268,14 +268,14 @@ the others; the dispatcher keeps unsent messages in SQLite until Telegram is rea
 | 1 | Aircraft ADS-B | 1090 MHz | readsb | per-slot summary, nearby/low alerts, squawk 7500/7600/7700 alarm |
 | 2 | ACARS / VDL2 | 131 / 136.9 MHz | acarsdec, dumpvdl2 | text messages |
 | 3 | Vessels AIS | 161.975/162.025 MHz | AIS-catcher | per-slot summary, nearby alerts, AIS-SART alarm |
-| 4 | Radiosondes | 400–406 MHz | rtl_power (+ radiosonde_auto_rx) | carrier candidates; launch/burst/landing with auto_rx |
+| 4 | Radiosondes | 400–406 MHz | IQ receiver (+ radiosonde_auto_rx) | sonde-shaped signals seen twice; launch/burst/landing with auto_rx |
 | 5 | ISM sensors | 433.92 / 868 MHz | rtl_433 | new devices (batched) |
 | 6 | APRS | 144.800 MHz | multimon-ng | positions, messages |
-| 7 | Distress beacons | 406 / 121.5 MHz | rtl_power / rtl_fm | **priority alarm**, 121.5 recording |
+| 7 | Distress beacons | 406 / 121.5 MHz | IQ receiver, built-in 406 decoder | **priority alarm** only after a valid BCH check / ELT siren |
 | 8 | GSM inventory | 900/1800 MHz | gr-gsm | cell IDs only (no content) |
-| 9–12 | Voice: amateur, airband, marine, CB/PMR | 144/430, 118–137, 156–162, 27/446 MHz | rtl_fm + VOX | recordings + transcripts |
+| 9–12 | Voice: amateur, airband, marine, CB/PMR | 144/430, 118–137, 156–162, 27/446 MHz | IQ receiver, SNR squelch, speech detector | recordings + transcripts |
 | 13 | Meteor-M | 137 MHz LRPT | SatDump | images per pass |
-| 14 | ISS | 145.800/145.825 MHz | rtl_fm / multimon-ng | voice, SSTV, packets |
+| 14 | ISS | 145.800/145.825 MHz | IQ receiver / multimon-ng | voice, SSTV, packets |
 | 15 | Inmarsat STD-C/AERO | ~1.5 GHz | SatDump / JAERO | text (needs L-band antenna + LNA; off by default) |
 | 16 | Spectrum watchdog | 24–1766 MHz | rtl_power | anomalies with waterfall |
 
@@ -284,6 +284,18 @@ emit JSON natively; AIS-catcher decodes both AIS channels from one dongle; rtl_4
 of sensor protocols; multimon-ng is a light pipe-friendly AFSK decoder; gr-gsm's scanner reads
 only broadcast cell identities; SatDump is the actively developed Meteor/Inmarsat pipeline;
 faster-whisper is fast on CPU and bilingual.
+
+## Signal quality: how a recording is accepted
+
+Voice, distress and ISS reception use a built-in IQ receiver (`rtlsdr_telegram/sdr/receiver.py`), not `rtl_fm`:
+
+1. **Measured gain.** An RTL-SDR has 8 bits; next to FM/TV transmitters a fixed gain of 40 dB clips it and fills empty channels with intermodulation. With `gain: auto` the band is measured and the highest linear gain is used (cached for 12 h).
+2. **All channels at once.** A 2 MHz window is split by an FFT filter bank; a transmission on any channel is caught from its first syllable.
+3. **Squelch on RF signal-to-noise ratio**, not on audio level: an FM discriminator is loudest when there is *no* signal.
+4. **Classification.** Only speech is reported. Static, bare carriers, tones, data bursts and the dongle's own clock harmonics (multiples of 14.4 and 24 MHz) are dropped and logged with the reason.
+5. **Clean audio.** Exact carrier offset, de-emphasis, 300–3400 Hz filter, gentle noise reduction, level control. Messages show the SNR and a quality label.
+
+Speech needs roughly 14 dB SNR for a usable transcript; at 10 dB expect wrong words.
 
 ## Scheduling on one dongle
 

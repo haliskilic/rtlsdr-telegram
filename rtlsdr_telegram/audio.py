@@ -1,42 +1,23 @@
-"""Threshold-triggered audio recording (spec sections 2 and 3).
+"""Recording of radio transmissions (spec sections 2 and 3).
 
-Reads the s16le PCM stream from rtl_fm and performs its own VOX detection: a
-segment opens when the level crosses the threshold and closes after
-`hangover_s` of silence. Flat-level segments (FM static / carriers) are
-rejected by the dynamics gate. Each closed segment is encoded to ogg/opus (or
-mp3) with ffmpeg; the raw WAV is optionally kept. The Dispatcher sends the file
-and the Transcriber turns it into text.
+The receiver (sdr/receiver.py) opens a channel on RF signal-to-noise ratio; this
+module demodulates each transmission, decides whether it is worth reporting
+(speech / siren / any modulation), cleans up the audio and encodes it to
+ogg/opus (or mp3/wav). The Dispatcher sends the file and the Transcriber turns it
+into text.
 """
 from __future__ import annotations
 
-import math
-import struct
 import subprocess
 import threading
 import time
 import wave
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
-from .proc import ManagedProcess
-
-
-def _rms_dbfs(block: bytes) -> float:
-    n = len(block) // 2
-    if n == 0:
-        return -120.0
-    try:
-        import numpy as np
-        a = np.frombuffer(block, dtype="<i2").astype(np.float32) / 32768.0
-        rms = float(np.sqrt(np.mean(a * a))) if a.size else 0.0
-    except ImportError:
-        acc = 0.0
-        for i in range(n):
-            v = struct.unpack_from("<h", block, i * 2)[0] / 32768.0
-            acc += v * v
-        rms = math.sqrt(acc / n)
-    return 20 * math.log10(rms) if rms > 0 else -120.0
+from .sdr import voicedsp as dsp
+from .sdr.receiver import Channel, ChannelBank, RawSegment, is_clock_spur, run_bank
 
 
 @dataclass
@@ -44,11 +25,22 @@ class Segment:
     path: str
     start_utc: datetime
     duration_s: float
-    peak_dbfs: float
-    mean_dbfs: float
+    snr_db: float            # median RF signal-to-noise ratio in the channel
+    snr_peak_db: float
     freq_hz: int
     final_path: str = ""
     channel: str | None = None
+    kind: str = ""
+    speech_score: float = 0.0
+    offset_hz: float = 0.0
+    truncated: bool = False
+
+    @property
+    def quality(self) -> str:
+        """good / fair / poor: how readable the recording should be."""
+        if self.snr_db >= 20:
+            return "good"
+        return "fair" if self.snr_db >= 13 else "poor"
 
 
 class AudioRecorder:
@@ -67,6 +59,8 @@ class AudioRecorder:
         self.tmp_dir = cfg.data_dir / "tmp"
         self.min_free_pct = float(cfg.get("paths.min_free_disk_pct", 10) or 0)
         self._disk_warned = 0.0
+        self.rejected: dict[str, int] = {}
+        self.last_stats: dict = {}
         try:
             from zoneinfo import ZoneInfo
             self.tz = ZoneInfo(cfg.get("timezone", "Europe/Istanbul"))
@@ -90,126 +84,102 @@ class AudioRecorder:
             return False
         return True
 
+    # ------------------------------------------------------------------ capture
     def record_window(self, freq_hz: int, duration_s: float, stop_event: threading.Event, *,
-                      mode: str = "fm", audio_rate: int = 16000, threshold_dbfs: float = -45.0,
-                      hangover_s: float = 1.5, min_segment_s: float = 0.6,
-                      max_segment_s: float = 120.0, gain=None, squelch: int = 0,
-                      channel: str | None = None, prefix: str = "rec",
-                      require_dynamics: bool = True, min_dynamics_db: float = 2.5) -> list[Segment]:
-        """Record for the window and return the completed segments."""
+                      mode: str = "fm", gain=None, channel: str | None = None, prefix: str = "rec",
+                      accept: str = "speech", **kw) -> list[Segment]:
+        """Record transmissions on one frequency."""
+        return self.record_channels(freq_hz + 150_000, [Channel(float(freq_hz), channel)], duration_s,
+                                    stop_event, mode=mode, gain=gain, prefix=prefix, accept=accept,
+                                    fs=960_000, **kw)
+
+    def record_channels(self, center_hz: float, channels: list[Channel], duration_s: float,
+                        stop_event: threading.Event, *, mode: str = "fm", gain=None,
+                        bw_hz: float | None = None, open_snr_db: float = 10.0, close_snr_db: float = 6.0,
+                        hangover_s: float = 1.2, min_segment_s: float = 0.8, max_segment_s: float = 120.0,
+                        min_speech_score: float = 0.5, prefix: str = "rec", accept: str = "speech",
+                        fs: int = 2_400_000, overtime_s: float = 20.0) -> list[Segment]:
+        """Watch all `channels` around `center_hz` at once and return the accepted transmissions.
+
+        accept: "speech"    - only voice (tones, data, bare carriers and static are dropped)
+                "modulated" - anything except a bare carrier (SSTV, ad-hoc scans)
+                "elt"       - only the 121.5 MHz distress siren
+        """
         if not self.disk_ok():
             stop_event.wait(min(duration_s, 5))
             return []
-        try:
-            cmd = self.sdr.rtl_fm_cmd(freq_hz, mode=mode, sample_rate=audio_rate,
-                                      resample=audio_rate, gain=gain, squelch=squelch)
-        except Exception as e:
-            self.log.warning("rtl_fm command could not be built: %s", e)
+        am = mode.lower() == "am"
+        bw = float(bw_hz or (7000 if am else 11000))
+        t_start = time.time()
+        gain = self.gain_for(center_hz, gain, stop_event)
+        left = duration_s - (time.time() - t_start)
+        if left < 1 or stop_event.is_set():
             return []
-        proc = ManagedProcess(cmd, name=f"{prefix}-rtlfm", text_stdout=False,
-                              log_path=self.cfg.log_dir / f"{prefix}_rtlfm.log")
-        segments: list[Segment] = []
+        bank = ChannelBank(center_hz, fs, channels, bw_hz=bw, open_db=open_snr_db, close_db=close_snr_db,
+                           hangover_s=hangover_s, max_segment_s=max_segment_s)
+        raw: list[RawSegment] = []
+        t0 = time.time()
         try:
-            self.sdr.wait_ready()
-        except Exception:
-            pass
-        try:
-            proc.start()
+            self.last_stats = run_bank(self.sdr, bank, left, stop_event, gain=gain,
+                                       on_segment=raw.append, logger=self.log, overtime_s=overtime_s)
         except Exception as e:
-            self.log.warning("rtl_fm failed to start: %s", e)
+            self.log.warning("capture failed at %.3f MHz: %s", center_hz / 1e6, e)
             return []
+        out = []
+        for r in raw:
+            seg = self._process(r, t0, am, accept, min_segment_s, min_speech_score, prefix)
+            if seg:
+                out.append(seg)
+        return out
 
-        bytes_per_s = audio_rate * 2
-        block_bytes = max(2, int(bytes_per_s * 0.1))  # ~100 ms block
-        deadline = time.time() + duration_s
+    def gain_for(self, freq_hz: float, gain, stop_event=None):
+        """Resolve "auto" to a measured, overload-free gain (hardware AGC reacts to the whole
+        band, FM broadcast included, and pumps the noise floor)."""
+        cal = getattr(self.sdr, "calibrator", None)
+        if cal is None or not self.sdr.is_auto_gain(gain):
+            return gain
+        return cal.measure(freq_hz, stop_event) or 28.0
 
-        active = False
-        buf = bytearray()
-        seg_start = 0.0
-        last_voice = 0.0
-        peak = -120.0
-        acc_lin = 0.0
-        acc_n = 0
-        levels: list[float] = []
+    def _process(self, r: RawSegment, t0: float, am: bool, accept: str, min_s: float,
+                 min_score: float, prefix: str) -> Segment | None:
+        f_mhz = r.channel.freq_hz / 1e6
 
-        def finalize():
-            nonlocal buf, peak, acc_lin, acc_n, active, levels
-            dur = len(buf) / bytes_per_s
-            # Dynamics gate: FM static / a carrier has a flat level, real speech varies
-            # with syllables. A low standard deviation of the level means noise or a
-            # carrier -> reject. (tuned with min_dynamics_db)
-            flat = False
-            if require_dynamics and len(levels) >= 4:
-                m = sum(levels) / len(levels)
-                var = sum((x - m) ** 2 for x in levels) / len(levels)
-                std = var ** 0.5
-                flat = std < min_dynamics_db
-            if dur >= min_segment_s and not flat:
-                seg = self._write_segment(bytes(buf), audio_rate, freq_hz, seg_start, dur,
-                                          peak, acc_lin, acc_n, channel, prefix)
-                if seg:
-                    segments.append(seg)
-            elif flat:
-                self.log.debug("segment rejected (flat level, probably static): std<%.1f dB", min_dynamics_db)
-            buf = bytearray()
-            peak = -120.0
-            acc_lin = 0.0
-            acc_n = 0
-            levels = []
-            active = False
+        def reject(why):
+            self.rejected[why] = self.rejected.get(why, 0) + 1
+            self.log.info("%s %.4f MHz: %.1f s, SNR %.0f dB dropped (%s)", prefix, f_mhz, r.open_s, r.snr_db, why)
 
-        try:
-            while time.time() < deadline and not stop_event.is_set():
-                block = proc.read_stdout_bytes(block_bytes, timeout=0.5)
-                now = time.time()
-                if block == b"":
-                    break  # EOF: rtl_fm ended/crashed
-                if block is None:
-                    # no data (squelch closed or a pause): treat as silence
-                    if active and now - last_voice >= hangover_s:
-                        finalize()
-                    if not proc.running:
-                        break
-                    continue
-                lvl = _rms_dbfs(block)
-                if lvl >= threshold_dbfs:
-                    if not active:
-                        active = True
-                        seg_start = now
-                        buf = bytearray()
-                        peak = lvl
-                        acc_lin = 0.0
-                        acc_n = 0
-                    last_voice = now
-                    buf += block
-                    peak = max(peak, lvl)
-                    acc_lin += 10 ** (lvl / 10)
-                    acc_n += 1
-                    levels.append(lvl)
-                    if len(buf) / bytes_per_s >= max_segment_s:
-                        finalize()
-                elif active:
-                    buf += block  # keep writing during the hangover
-                    if now - last_voice >= hangover_s:
-                        # trim the trailing silence
-                        tail = int(hangover_s * bytes_per_s)
-                        if len(buf) > tail:
-                            buf = buf[:-tail]
-                        finalize()
-            if active:
-                finalize()
-        finally:
-            proc.stop()
-            try:
-                self.sdr.mark_released()
-            except Exception:
-                pass
-        return segments
+        if r.open_s < min_s:
+            return reject("short")
+        gate, span = dsp.carrier_gate(r.iq, r.rate, r.snr_db)
+        audio, offset, mod = (dsp.demod_am if am else dsp.demod_fm)(r.iq[span], r.rate)
+        g = gate[span]
+        audio = audio * g[len(g) - len(audio):]
+        if is_clock_spur(r.channel.freq_hz + offset, 600) and mod < (0.1 if am else 700):
+            return reject("receiver spur")
+        voice = dsp.to_voice_band(audio, r.rate, deemphasis=not am)
+        c = dsp.classify(voice)
+        if accept == "elt":
+            if dsp.elt_sweep_score(voice) < 0.5:
+                return reject("no ELT sweep")
+        elif accept == "speech":
+            if c.kind != dsp.SPEECH or c.speech_score < min_score:
+                return reject(f"not speech: {c.kind}, score {c.speech_score:.2f}")
+        elif mod < (0.04 if am else 250):
+            return reject("bare carrier")
+        if accept == "speech":
+            voice = dsp.denoise(voice)
+        voice = dsp.normalize(voice)
+        pcm = (voice * 32767).astype("<i2").tobytes()
+        start = t0 + r.start_s + span.start / r.rate
+        seg = self._write_segment(pcm, dsp.AUDIO_RATE, int(r.channel.freq_hz), start,
+                                  len(voice) / dsp.AUDIO_RATE, r.snr_peak_db, r.snr_db, r.channel.name, prefix)
+        if seg:
+            seg.kind, seg.speech_score, seg.offset_hz, seg.truncated = c.kind, c.speech_score, offset, r.truncated
+        return seg
 
     def _write_segment(self, pcm: bytes, rate: int, freq_hz: int, start_ts: float, dur: float,
-                       peak: float, acc_lin: float, acc_n: int, channel, prefix) -> Segment | None:
+                       snr_peak: float, snr: float, channel, prefix) -> Segment | None:
         start_dt = datetime.fromtimestamp(start_ts, tz=timezone.utc)
-        mean = 10 * math.log10(acc_lin / acc_n) if acc_n else peak
         stamp = start_dt.astimezone(self.tz).strftime("%Y%m%d-%H%M%S")
         base = f"{prefix}_{stamp}_{freq_hz // 1000}k"
         wav_path = self.tmp_dir / f"{base}.wav"
@@ -223,7 +193,7 @@ class AudioRecorder:
         except (wave.Error, OSError) as e:
             self.log.warning("WAV write failed: %s", e)
             return None
-        seg = Segment(str(wav_path), start_dt, dur, peak, mean, freq_hz, channel=channel)
+        seg = Segment(str(wav_path), start_dt, dur, snr, snr_peak, freq_hz, channel=channel)
         final = self._encode(wav_path, base)
         seg.final_path = final or str(wav_path)
         if final and final != str(wav_path) and not self.keep_wav:

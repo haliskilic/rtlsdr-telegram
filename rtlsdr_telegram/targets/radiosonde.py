@@ -1,8 +1,8 @@
 """Target 4 — Weather balloons (radiosondes, 400–406 MHz).
 
 Two modes:
-  (a) Detection (built in): rtl_power sweeps 400–406 MHz and strong narrow-band
-      carriers are reported as radiosonde candidates. Needs the dongle.
+  (a) Detection (built in): continuous signals with the bandwidth of a sonde,
+      seen in two scans and not permanent, are reported as candidates.
   (b) Telemetry (radiosonde_auto_rx integration): when auto_rx is installed
       separately, its `*_sonde.log` CSV files are watched; launch (first frame),
       altitude, burst (fast descent after the peak) and an estimated landing
@@ -16,15 +16,59 @@ from __future__ import annotations
 import csv
 import glob
 import math
-import os
+import subprocess
 import threading
 import time
 from pathlib import Path
 
+import numpy as np
+
 from ..events import Category, PRIO_IMPORTANT
 from ..geo import haversine_km, bearing_deg, compass
 from ..i18n import t
+from ..sdr.receiver import is_clock_spur, u8_to_iq
 from .base import TargetBase
+
+
+def find_carriers(raw: bytes, center_hz: float, fs: int, min_snr_db: float) -> list[tuple[float, float, float]]:
+    """Continuous signals 2.5–18 kHz wide (all common sonde types) -> [(Hz, SNR dB, width Hz)].
+
+    Bare carriers, receiver spurs and intermittent telemetry are excluded."""
+    N = 4096
+    x = u8_to_iq(raw[: len(raw) // (2 * N) * 2 * N]).reshape(-1, N)
+    parts = max(6, len(x) // 80)                       # ~0.14 s each
+    if len(x) < parts * 4:
+        return []
+    w = np.hanning(N).astype(np.float32)
+    P = np.stack([np.mean(np.abs(np.fft.fftshift(np.fft.fft(c * w, axis=1), axes=1)) ** 2, axis=0)
+                  for c in np.array_split(x, parts)])
+    res = fs / N
+    k = np.ones(5) / 5
+    P = np.stack([np.convolve(p, k, mode="same") for p in P])
+    psd = P.mean(0)
+    g = N // 32
+    noise = np.interp(np.arange(N), (np.arange(32) + 0.5) * g, np.median(psd.reshape(32, g), axis=1))
+    r = psd / noise
+    out, used = [], np.zeros(N, bool)
+    used[: N // 20] = used[-N // 20:] = True           # filter edges
+    for i in np.argsort(-r):
+        if r[i] < 10 ** (min_snr_db / 10):
+            break
+        if used[i]:
+            continue
+        thr = max(2.0, r[i] / 10)
+        lo = hi = i
+        while lo > 0 and r[lo - 1] > thr:
+            lo -= 1
+        while hi < N - 1 and r[hi + 1] > thr:
+            hi += 1
+        used[max(0, lo - 8): hi + 9] = True
+        width = (hi - lo + 1) * res
+        f = center_hz + ((lo + hi) / 2 - N / 2) * res
+        steady = np.mean(P[:, lo:hi + 1].mean(1) > 0.5 * psd[lo:hi + 1].mean())
+        if 4000 <= width <= 20000 and steady > 0.95 and not is_clock_spur(f):
+            out.append((float(f), float(10 * np.log10(r[i])), float(width)))
+    return out
 
 
 class RadiosondeTarget(TargetBase):
@@ -34,16 +78,16 @@ class RadiosondeTarget(TargetBase):
     CLASS = "waiting"
     DEFAULTS = {
         "enabled": True, "priority": 4, "dwell_s": 45, "period_s": 600,
-        "scan_start_mhz": 400.0, "scan_end_mhz": 406.0, "bin_khz": 5,
-        "detect_threshold_db": 12.0, "gain": "auto", "carrier_repeat_min": 180,
+        "scan_start_mhz": 400.0, "scan_end_mhz": 406.0,
+        "detect_threshold_db": 10.0, "gain": "auto",
         "auto_rx": {"enabled": False, "log_dir": "", "manage": False, "descent_rate_landing": True},
     }
 
     def tools_available(self):
         if self.conf.get("auto_rx", {}).get("enabled"):
             return True, ""
-        ok = self.sdr.bin_rtl_power is not None
-        return ok, ("" if ok else "rtl_power not found")
+        ok = self.sdr.bin_rtl_sdr is not None
+        return ok, ("" if ok else "rtl_sdr not found")
 
     def needs_device(self) -> bool:
         # in auto_rx telemetry mode auto_rx owns the dongle; we only read logs
@@ -58,70 +102,48 @@ class RadiosondeTarget(TargetBase):
 
     # ------------------------------------------------------- (a) detection mode
     def _detect_scan(self, stop_event, secs):
-        if not self.sdr.bin_rtl_power:
-            return
-        start = int(self.conf.get("scan_start_mhz", 400.0) * 1e6)
-        end = int(self.conf.get("scan_end_mhz", 406.0) * 1e6)
-        binhz = int(self.conf.get("bin_khz", 5) * 1000)
-        thr = float(self.conf.get("detect_threshold_db", 12.0))
-        rows: list[tuple[float, float]] = []  # (freq_hz, dB)
-
-        def on_line(line):
-            parts = [p.strip() for p in line.split(",")]
-            if len(parts) < 7:
+        a, b = float(self.conf.get("scan_start_mhz", 400.0)) * 1e6, float(self.conf.get("scan_end_mhz", 406.0)) * 1e6
+        fs, n = 2_400_000, max(1, math.ceil((b - a) / 2.1e6))
+        step = (b - a) / n
+        gain = self.sdr.tool_gain(self.conf.get("gain", "auto"), (a + b) / 2, stop_event)
+        for i in range(n):
+            if stop_event.is_set():
                 return
+            center = a + (i + 0.5) * step
+            self.sdr.wait_ready()
             try:
-                f_low = float(parts[2]); step = float(parts[4])
-                vals = [float(x) for x in parts[6:] if x]
-            except ValueError:
+                raw = subprocess.run(self.sdr.iq_cmd(int(center), fs, gain=gain, num_samples=fs * 3),
+                                     capture_output=True, timeout=12).stdout[fs:]
+            except (subprocess.SubprocessError, OSError) as e:
+                self.log_error(f"radiosonde capture failed: {e}")
                 return
-            for i, v in enumerate(vals):
-                rows.append((f_low + i * step, v))
+            finally:
+                self.sdr.mark_released()
+            for f_hz, snr, width in find_carriers(raw, center, fs, float(self.conf.get("detect_threshold_db", 10.0))):
+                if a <= f_hz <= b:
+                    self._candidate(f_hz, snr, width)
 
-        try:
-            proc = self.sdr.power_scan(start, end, binhz, integration="1", gain=self.conf.get("gain", "auto"),
-                                       oneshot=True, log_path=self.cfg.log_dir / "sonde_scan.log")
-        except Exception as e:
-            self.log_error(f"rtl_power could not be started: {e}")
+    def _candidate(self, f_hz, snr, width):
+        """A balloon is audible for ~2-3 h: report on the second sighting, ignore permanent carriers."""
+        f_mhz = f_hz / 1e6
+        key = f"{round(f_mhz / 0.02) * 0.02:.2f}"
+        prev = self.st.registry_get("sonde_sig", key)
+        now = time.time()
+        d = dict(prev["data"]) if prev and prev.get("data") else {}
+        if not prev or now - float(prev["last_seen"]) > 3 * 3600:
+            d = {"since": now}
+        self.registry_touch("sonde_sig", key, d)
+        self.st.registry_set_data("sonde_sig", key, d)
+        age = now - float(d.get("since", now))
+        self.log.info("400-406 MHz: %.3f MHz, SNR %.0f dB, width %.1f kHz, seen for %.0f min", f_mhz, snr, width / 1e3, age / 60)
+        if not 60 < age < 5 * 3600 or d.get("reported"):
             return
-        proc.on_line = on_line
-        try:
-            proc.start()
-            deadline = time.time() + min(secs, 20)
-            while time.time() < deadline and proc.running and not stop_event.is_set():
-                stop_event.wait(0.5)
-        finally:
-            proc.stop()
-        if not rows:
-            return
-        vals = [v for _, v in rows]
-        med = sorted(vals)[len(vals) // 2]
-        peaks = [(f, v) for f, v in rows if v - med >= thr]
-        peaks.sort(key=lambda x: -x[1])
-        reported = set()
-        repeat_s = float(self.conf.get("carrier_repeat_min", 180)) * 60
-        for f_hz, v in peaks[:3]:
-            f_mhz = round(f_hz / 1e6, 3)
-            bucket = round(f_mhz, 2)
-            if bucket in reported:
-                continue
-            reported.add(bucket)
-            prev = self.st.registry_get("sonde_carrier", f"{bucket:.2f}")
-            is_new, _, _ = self.registry_touch("sonde_carrier", f"{bucket:.2f}", {"db": round(v - med, 1)})
-            # do not re-report the same persistent carrier (pager/telemetry) every slot
-            if not is_new and prev and (time.time() - float(prev["data"].get("reported", 0))) < repeat_s:
-                continue
-            d = (prev["data"] if prev else {})
-            d.update({"reported": time.time(), "db": round(v - med, 1)})
-            self.st.registry_set_data("sonde_carrier", f"{bucket:.2f}", d)
-            ev = self.make_event(
-                t("evt.sonde_carrier"),
-                summary=t("sonde.carrier_summary", f=f"{f_mhz:.3f}", db=f"{v - med:.0f}"),
-                body=t("sonde.carrier_body"),
-                freq_mhz=f_mhz, signal=t("common.above_floor", db=f"{v - med:.0f}"), signal_value=v,
-                priority=(self.priority if not is_new else PRIO_IMPORTANT),
-                dedup_key=f"sonde-carrier-{bucket:.2f}")
-            self.emit(ev)
+        d["reported"] = now
+        self.st.registry_set_data("sonde_sig", key, d)
+        self.emit(self.make_event(
+            t("evt.sonde_carrier"), summary=t("sonde.carrier_summary", f=f"{f_mhz:.3f}", db=f"{snr:.0f}"),
+            body=t("sonde.carrier_body"), freq_mhz=round(f_mhz, 3), signal=t("common.snr", v=f"{snr:.0f}"),
+            signal_value=snr, dedup_key=f"sonde-sig-{key}"))
 
     # --------------------------------------------- (b) auto_rx telemetry mode
     def _ingest_auto_rx(self, stop_event, secs):

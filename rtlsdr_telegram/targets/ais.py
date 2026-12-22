@@ -72,7 +72,7 @@ class AISTarget(TargetBase):
 
     def _run_catcher(self, stop_event, secs):
         binary = self.cfg.which("AIS-catcher")
-        gain = self.conf.get("gain", "auto")
+        gain = self.sdr.tool_gain(self.conf.get("gain", "auto"), 162.0e6, stop_event)
         cmd = [binary, f"-d:{self.sdr.device_index}", "-o", "5", "-q"]
         if self.sdr.ppm:
             cmd += ["-p", str(self.sdr.ppm)]

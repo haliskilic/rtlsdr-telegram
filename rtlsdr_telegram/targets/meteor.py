@@ -30,7 +30,7 @@ class MeteorTarget(TargetBase):
     CLASS = "pass"
     DEFAULTS = {
         "enabled": True, "priority": 2, "dwell_s": 0, "period_s": 0,
-        "min_elevation": 20, "gain": 42, "samplerate": 1024000,
+        "min_elevation": 20, "gain": "auto", "samplerate": 1024000,
         "pipeline": "meteor_m2-x_lrpt", "lookahead_h": 16,
         "satellites": [
             {"name": "METEOR-M2 3", "norad": 57166, "freq_mhz": 137.9, "pipeline": "meteor_m2-x_lrpt"},
@@ -129,9 +129,12 @@ class MeteorTarget(TargetBase):
         freq_hz = int(sat["freq_mhz"] * 1e6)
         sr = int(self.conf.get("samplerate", 1024000))
         timeout = int(min(duration_s, max(60, p.duration_s)))
+        gain = self.sdr.tool_gain(self.conf.get("gain", "auto"), freq_hz, stop_event)
+        if self.sdr.is_auto_gain(gain):
+            gain = 38
         cmd = [binary, "live", sat.get("pipeline", self.conf.get("pipeline")), str(outdir),
                "--source", "rtlsdr", "--samplerate", str(sr), "--frequency", str(freq_hz),
-               "--gain", str(self.conf.get("gain", 42)), "--timeout", str(timeout)]
+               "--gain", str(gain), "--timeout", str(timeout)]
         if self.sdr.ppm:
             cmd += ["--ppm_correction", str(self.sdr.ppm)]
         self.log.info("Meteor pass: %s, max elevation %.0f°, %.0f s", sat["name"], p.max_elevation, p.duration_s)

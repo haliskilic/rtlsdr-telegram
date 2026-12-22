@@ -29,6 +29,7 @@ from pathlib import Path
 
 from ..events import Category, Attachment, PRIO_NORMAL
 from ..i18n import t
+from ..sdr.receiver import is_clock_spur
 from .base import TargetBase
 
 try:
@@ -200,6 +201,8 @@ class SpectrumTarget(TargetBase):
         groups.sort(key=lambda g: -g["peak_over"])
         min_bw = float(self.conf.get("min_bandwidth_khz", 25)) / 1000.0
         emitted = 0
+        # the dongle's own clock harmonics are not transmissions
+        groups = [g for g in groups if not (g["f_hi"] - g["f_lo"] < 0.06 and is_clock_spur(g["peak_f"] * 1e6, 26e3))]
         for g in groups[:budget]:
             if g["f_hi"] - g["f_lo"] + 0.001 < min_bw and g["peak_over"] < thr + 6:
                 pass  # a single strong bin is still worth reporting

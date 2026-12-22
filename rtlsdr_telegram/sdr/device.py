@@ -71,6 +71,7 @@ class SdrManager:
         # otherwise the next tool fails with "usb_claim_interface error -6".
         self._last_release = 0.0
         self.release_gap_s = 1.0
+        self.calibrator = None          # GainCalibrator, assigned by the application
         # external tool paths
         self.bin_rtl_test = which("rtl_test")
         self.bin_rtl_fm = which("rtl_fm")
@@ -197,6 +198,15 @@ class SdrManager:
         if g is None or str(g).strip().lower() in ("auto", "agc", "-1", ""):
             return []
         return [flag, str(g)]
+
+    def tool_gain(self, gain, freq_hz: float, stop_event=None):
+        """Gain for an external decoder: "auto" becomes the measured overload-free value.
+
+        Must be called while holding the dongle and before the tool starts."""
+        if not self.is_auto_gain(gain) or self.calibrator is None or not self.bin_rtl_sdr:
+            return gain
+        g = self.calibrator.measure(freq_hz, stop_event)
+        return gain if g is None else g
 
     @staticmethod
     def is_auto_gain(g) -> bool:

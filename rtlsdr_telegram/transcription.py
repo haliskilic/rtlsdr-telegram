@@ -44,7 +44,7 @@ class Transcriber:
         self.language = (tc.get("language") or "auto").lower()
         self.timeout_s = int(tc.get("timeout_s", 300))
         self.vad = bool(tc.get("vad", True))
-        self.beam_size = int(tc.get("beam_size", 1))
+        self.beam_size = int(tc.get("beam_size", 5))
         self.prompts = tc.get("prompts", {}) or {}
         self.api = tc.get("api", {}) or {}
         self.ffmpeg = cfg.get("audio.ffmpeg", "ffmpeg")
@@ -183,8 +183,16 @@ class Transcriber:
         segments, info = self._model.transcribe(
             audio, language=lang, beam_size=self.beam_size, vad_filter=self.vad,
             initial_prompt=prompt, condition_on_previous_text=False)
-        text = " ".join(s.text.strip() for s in segments).strip()
+        text = " ".join(s.text.strip() for s in segments if self._credible(s)).strip()
         return TranscriptionResult(text, getattr(info, "language", lang), "done")
+
+    @staticmethod
+    def _credible(s) -> bool:
+        """Whisper invents fluent sentences for noise; its own statistics give them away."""
+        if getattr(s, "compression_ratio", 1.0) > 2.4:
+            return False                     # the same phrase over and over
+        logp = getattr(s, "avg_logprob", 0.0)
+        return logp > -1.2 and not (getattr(s, "no_speech_prob", 0.0) > 0.6 and logp < -0.6)
 
     def _transcribe_whisper(self, wav: str, lang: str | None, prompt: str | None) -> TranscriptionResult:
         res = self._model.transcribe(wav, language=lang, initial_prompt=prompt,
