@@ -268,7 +268,7 @@ the others; the dispatcher keeps unsent messages in SQLite until Telegram is rea
 | 1 | Aircraft ADS-B | 1090 MHz | readsb | per-slot summary, nearby/low alerts, squawk 7500/7600/7700 alarm |
 | 2 | ACARS / VDL2 | 131 / 136.9 MHz | acarsdec, dumpvdl2 | text messages |
 | 3 | Vessels AIS | 161.975/162.025 MHz | AIS-catcher | per-slot summary, nearby alerts, AIS-SART alarm |
-| 4 | Radiosondes | 400–406 MHz | IQ receiver (+ radiosonde_auto_rx) | sonde-shaped signals seen twice; launch/burst/landing with auto_rx |
+| 4 | Radiosondes | 400–406 MHz | IQ receiver (+ radiosonde_auto_rx) | sonde-shaped signals with a changing level; launch/burst/landing with auto_rx |
 | 5 | ISM sensors | 433.92 / 868 MHz | rtl_433 | new devices (batched) |
 | 6 | APRS | 144.800 MHz | multimon-ng | positions, messages |
 | 7 | Distress beacons | 406 / 121.5 MHz | IQ receiver, built-in 406 decoder | **priority alarm** only after a valid BCH check / ELT siren |

@@ -115,16 +115,19 @@ class RadiosondeTarget(TargetBase):
                 raw = subprocess.run(self.sdr.iq_cmd(int(center), fs, gain=gain, num_samples=fs * 3),
                                      capture_output=True, timeout=12).stdout[fs:]
             except (subprocess.SubprocessError, OSError) as e:
+                self.sdr.mark_released()
+                self.sdr.note_capture(bool(getattr(e, "stdout", None)))
                 self.log_error(f"radiosonde capture failed: {e}")
                 return
-            finally:
-                self.sdr.mark_released()
+            self.sdr.mark_released()
+            self.sdr.note_capture(len(raw) > 0)
             for f_hz, snr, width in find_carriers(raw, center, fs, float(self.conf.get("detect_threshold_db", 10.0))):
                 if a <= f_hz <= b:
                     self._candidate(f_hz, snr, width)
 
     def _candidate(self, f_hz, snr, width):
-        """A balloon is audible for ~2-3 h: report on the second sighting, ignore permanent carriers."""
+        """A balloon moves, so its level changes, and it is gone after ~3 h. A fixed
+        transmitter keeps the same level for hours: that one is never reported."""
         f_mhz = f_hz / 1e6
         key = f"{round(f_mhz / 0.02) * 0.02:.2f}"
         prev = self.st.registry_get("sonde_sig", key)
@@ -132,11 +135,13 @@ class RadiosondeTarget(TargetBase):
         d = dict(prev["data"]) if prev and prev.get("data") else {}
         if not prev or now - float(prev["last_seen"]) > 3 * 3600:
             d = {"since": now}
+        d["snr"] = (d.get("snr") or [])[-19:] + [round(snr, 1)]
         self.registry_touch("sonde_sig", key, d)
         self.st.registry_set_data("sonde_sig", key, d)
         age = now - float(d.get("since", now))
         self.log.info("400-406 MHz: %.3f MHz, SNR %.0f dB, width %.1f kHz, seen for %.0f min", f_mhz, snr, width / 1e3, age / 60)
-        if not 60 < age < 5 * 3600 or d.get("reported"):
+        moving = len(d["snr"]) >= 3 and max(d["snr"]) - min(d["snr"]) >= 4.0
+        if not 60 < age < 5 * 3600 or d.get("reported") or not moving:
             return
         d["reported"] = now
         self.st.registry_set_data("sonde_sig", key, d)

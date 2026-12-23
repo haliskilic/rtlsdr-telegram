@@ -71,6 +71,10 @@ class SdrManager:
         # otherwise the next tool fails with "usb_claim_interface error -6".
         self._last_release = 0.0
         self.release_gap_s = 1.0
+        self._silent = 0                # consecutive captures without a single sample
+        self._resets = 0                # USB resets since the last good capture
+        self._last_reset = 0.0
+        self.on_dead = None             # callback(resets): resets did not help, or it works again (0)
         self.calibrator = None          # GainCalibrator, assigned by the application
         # external tool paths
         self.bin_rtl_test = which("rtl_test")
@@ -142,6 +146,55 @@ class SdrManager:
         """A target used the dongle successfully — mark present and refresh the probe time."""
         self.info = DeviceInfo(True, self.device_index, detail=(self.info.detail if self.info else "RTL-SDR"))
         self._probe_ts = time.time()
+
+    # ----------------------------------------------------------- recovery
+    def note_capture(self, got_data: bool) -> None:
+        """Every IQ capture reports here. A hung RTL2832 still enumerates and opens
+        but delivers nothing until the USB port is reset; do that automatically."""
+        if got_data:
+            if self._resets:
+                self.log.info("dongle delivers data again (USB resets: %d)", self._resets)
+                if self._resets > 3 and self.on_dead:
+                    self.on_dead(0)
+            self._silent = self._resets = 0
+            return
+        self._silent += 1
+        # first after 2 silent captures, then ever more rarely (1, 2, 4 ... 30 min)
+        wait = min(1800, 60 * 2 ** max(0, self._resets - 1)) if self._resets else 0
+        if self._silent < 2 or time.time() - self._last_reset < wait:
+            return
+        self._resets += 1
+        self._last_reset = time.time()
+        ok = self.usb_reset()
+        self.log.warning("dongle silent for %d captures: USB reset %s", self._silent, "done" if ok else "FAILED")
+        if self._resets == 4 and self.on_dead:
+            self.on_dead(self._resets)
+
+    def usb_reset(self) -> bool:
+        """Linux: USBDEVFS_RESET, the software equivalent of re-plugging."""
+        try:
+            import fcntl
+        except ImportError:
+            return False
+        nodes = []
+        for d in sorted(Path("/sys/bus/usb/devices").glob("*/idProduct")):
+            try:
+                rd = lambda n: (d.parent / n).read_text().strip()  # noqa: E731
+                if rd("idVendor") == "0bda" and rd("idProduct") in ("2832", "2838"):
+                    nodes.append(f"/dev/bus/usb/{int(rd('busnum')):03d}/{int(rd('devnum')):03d}")
+            except (OSError, ValueError):
+                continue
+        if self.device_index >= len(nodes):
+            return False
+        try:
+            with open(nodes[self.device_index], "wb", buffering=0) as f:
+                fcntl.ioctl(f, 0x5514, 0)       # USBDEVFS_RESET
+        except OSError as e:
+            self.log.warning("USB reset of %s failed: %s", nodes[self.device_index], e)
+            return False
+        time.sleep(2)
+        self.mark_released()
+        return True
 
     # ----------------------------------------------------------- leasing
     def lease(self, owner: str) -> DeviceLease:

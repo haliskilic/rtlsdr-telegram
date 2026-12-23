@@ -266,7 +266,7 @@ etkilemez; dispatcher gönderilemeyen mesajları Telegram erişilene kadar SQLit
 | 1 | Uçak ADS-B | 1090 MHz | readsb | slot özeti, yakın/alçak uyarıları, squawk 7500/7600/7700 alarmı |
 | 2 | ACARS / VDL2 | 131 / 136.9 MHz | acarsdec, dumpvdl2 | metin mesajları |
 | 3 | Gemi AIS | 161.975/162.025 MHz | AIS-catcher | slot özeti, yakın gemi uyarıları, AIS-SART alarmı |
-| 4 | Radyosonda | 400–406 MHz | IQ alıcı (+ radiosonde_auto_rx) | iki kez görülen sonda biçimli sinyaller; auto_rx ile kalkış/patlama/düşüş |
+| 4 | Radyosonda | 400–406 MHz | IQ alıcı (+ radiosonde_auto_rx) | gücü değişen sonda biçimli sinyaller; auto_rx ile kalkış/patlama/düşüş |
 | 5 | ISM sensörler | 433.92 / 868 MHz | rtl_433 | yeni cihazlar (toplu) |
 | 6 | APRS | 144.800 MHz | multimon-ng | konum, mesaj |
 | 7 | Acil vericiler | 406 / 121.5 MHz | IQ alıcı, yerleşik 406 çözücü | yalnızca geçerli BCH denetimi / ELT sireni sonrası **öncelikli alarm** |

@@ -74,6 +74,7 @@ class Application:
         self.dispatcher = Dispatcher(cfg, self.storage, self.client, self.log.getChild("disp"))
         self.sdr = SdrManager(cfg, self.log.getChild("sdr"))
         self.sdr.calibrator = GainCalibrator(self.sdr, self.log.getChild("gain"), self.storage)
+        self.sdr.on_dead = self._dongle_alert
         self.audio = AudioRecorder(cfg, self.sdr, self.log.getChild("audio"))
         self.transcriber = Transcriber(cfg, self.log.getChild("asr"))
         self.tworker = TranscriptionWorker(self.transcriber, self.dispatcher, self.storage,
@@ -180,6 +181,13 @@ class Application:
                 self._stop.wait(30)
         finally:
             self.shutdown()
+
+    def _dongle_alert(self, resets: int):
+        """The receiver is deaf although it is plugged in; tell the user once, and when it is back."""
+        key = "sys.dongle_dead" if resets else "sys.dongle_back"
+        ev = Event(t(key), Category.SISTEM, summary=t(key), body=t(key + "_body"),
+                   priority=PRIO_IMPORTANT, target="system")
+        self.dispatcher.submit(ev)
 
     def _heartbeat(self):
         try:

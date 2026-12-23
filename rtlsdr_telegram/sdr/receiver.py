@@ -332,10 +332,12 @@ class GainCalibrator:
         try:
             r = subprocess.run(self.sdr.iq_cmd(int(freq_hz), fs, gain=gain, num_samples=n),
                                capture_output=True, timeout=8)
-        except (subprocess.SubprocessError, OSError):
-            return None
-        finally:
+        except (subprocess.SubprocessError, OSError) as e:
             self.sdr.mark_released()
+            self.sdr.note_capture(bool(getattr(e, "stdout", None)))
+            return None
+        self.sdr.mark_released()
+        self.sdr.note_capture(len(r.stdout) > 0)
         raw = r.stdout[-(n // 2) * 2 * 2:]      # skip the tuner settling time
         return raw if len(raw) > n // 2 else None
 
@@ -354,7 +356,7 @@ def run_bank(sdr, bank: ChannelBank, seconds: float, stop_event, *, gain, on_seg
             now = time.time() - t0
             if now >= seconds and (not bank.open or now >= seconds + overtime_s):
                 break
-            raw = st.read()
+            raw = st.read(3.0 if blocks else 6.0)      # opening is slow on a busy machine
             if raw is None:
                 break
             blocks += 1
@@ -369,6 +371,10 @@ def run_bank(sdr, bank: ChannelBank, seconds: float, stop_event, *, gain, on_seg
         for s in bank.take():
             on_segment(s)
     sdr.mark_released()
+    if blocks or not stop_event.is_set():
+        sdr.note_capture(blocks > 0)
+    if not blocks and stop_event.is_set():
+        return {"blocks": 0, "dropped": 0, "clip": 0.0}
     if not blocks:
         tail = st.stderr.decode("utf-8", "replace").strip().splitlines()[-2:]
         raise RuntimeError("no IQ data from rtl_sdr: " + " | ".join(tail))

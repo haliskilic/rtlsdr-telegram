@@ -164,6 +164,8 @@ class AudioRecorder:
         elif accept == "speech":
             if c.kind != dsp.SPEECH or c.speech_score < min_score:
                 return reject(f"not speech: {c.kind}, score {c.speech_score:.2f}")
+            if r.snr_db < 12 and r.open_s < 2.5:
+                return reject("too weak and short to judge")
         elif mod < (0.04 if am else 250):
             return reject("bare carrier")
         if accept == "speech":
