@@ -12,7 +12,8 @@ Conflict priority:
 
 The normal cycle is fair: score = (lateness / period) / priority, so lower
 priority targets still get their turn once they are proportionally later, and
-a target that never ran is always served first. The state is visible with
+a target that never ran is always served first. A slot of the cycle is cut short
+when a satellite pass begins before its end. The state is visible with
 /status (what is being listened to now, what comes next). Without a dongle the
 loop waits and reports; it resumes automatically when the dongle appears.
 """
@@ -25,6 +26,11 @@ from datetime import datetime, timezone
 
 from .events import Category
 from .i18n import t as _t
+from .storage import ErrorThrottle
+
+#: Targets that can raise an emergency alarm (406/121.5 MHz beacon, squawk 7500/7600/7700,
+#: AIS distress transmitter). /mute silences their messages, but they are still listened to.
+ALARM_TARGETS = ("emergency", "adsb", "ais")
 
 
 @dataclass
@@ -48,6 +54,8 @@ class SchedState:
     next_pass_info: str = ""
     device_present: bool = False
     last_device_note: float = 0.0
+    missing_since: float = 0.0
+    missing_reported: bool = False
 
 
 class Scheduler:
@@ -66,8 +74,11 @@ class Scheduler:
         self.no_device_retry_s = float(sc.get("no_device_retry_s", 60))
         self.grace_s = float(sc.get("grace_s", 8))
         self.adhoc_default_s = float(sc.get("adhoc_default_s", 120))
+        self.missing_alert_s = 300.0   # no dongle for this long: tell the user once
+        self.error_wait_s = 10.0
+        self._errors = ErrorThrottle(logger)
         self.state = SchedState()
-        self.muted: set[str] = set(self.st.kv_get("muted_categories", []) or [])
+        self.muted: set[str] = set(self.st.kv_get("muted_categories", []) or []) - {Category.ACIL.value}
         self.boosts: dict[str, float] = {}
         self.adhoc: list[AdhocRequest] = []
         self._adhoc_lock = threading.Lock()
@@ -89,8 +100,9 @@ class Scheduler:
 
     # ------------------------------------------------- external control
     def mute(self, category: str) -> bool:
+        """Mute until unmute(), also across restarts. Emergencies cannot be muted."""
         cat = Category.parse(category)
-        if not cat:
+        if not cat or cat == Category.ACIL:
             return False
         self.muted.add(cat.value)
         self.st.kv_set("muted_categories", list(self.muted))
@@ -106,6 +118,10 @@ class Scheduler:
 
     def is_muted(self, cat: Category) -> bool:
         return cat.value in self.muted
+
+    def _mute_skips(self, target) -> bool:
+        """A muted category is not listened to, except for the targets that can raise an alarm."""
+        return self.is_muted(target.CATEGORY) and target.KEY not in ALARM_TARGETS
 
     def boost(self, key: str) -> bool:
         if key not in self.by_key:
@@ -147,24 +163,33 @@ class Scheduler:
     # --------------------------------------------------------- main loop
     def _loop(self):
         while not self._stop.is_set():
-            # 1) is the dongle present?
-            if not self.sdr.device_present():
-                self.state.device_present = False
-                self._note_no_device()
-                self._stop.wait(self.no_device_retry_s)
-                continue
-            if not self.state.device_present:
-                self.state.device_present = True
-                self.log.info("dongle ready: %s", self.sdr.info.detail if self.sdr.info else "")
-            # 2) choose the next action
-            action = self._choose_action()
-            if action is None:
-                self.state.current_target = ""
-                self.state.current_name = _t("status.idle")
-                self.state.current_freq_text = "—"
-                self._stop.wait(2)
-                continue
-            self._run_action(action)
+            try:
+                self._step()
+            except Exception as e:
+                # e.g. the database is locked or the disk is full: wait and go on listening
+                self._errors.report("scheduler", e)
+                self._stop.wait(self.error_wait_s)
+
+    def _step(self):
+        # 1) is the dongle present?
+        if not self.sdr.device_present():
+            self.state.device_present = False
+            self._note_no_device()
+            self._stop.wait(self.no_device_retry_s)
+            return
+        if not self.state.device_present:
+            self.state.device_present = True
+            self.log.info("dongle ready: %s", self.sdr.info.detail if self.sdr.info else "")
+            self._note_device_back()
+        # 2) choose the next action
+        action = self._choose_action()
+        if action is None:
+            self.state.current_target = ""
+            self.state.current_name = _t("status.idle")
+            self.state.current_freq_text = "—"
+            self._stop.wait(2)
+            return
+        self._run_action(action)
 
     def _note_no_device(self):
         now = time.time()
@@ -172,6 +197,23 @@ class Scheduler:
             self.state.last_device_note = now
             detail = self.sdr.info.detail if self.sdr.info else "dongle not found"
             self.log.warning("SDR dongle missing: %s", detail)
+        if not self.state.missing_since:
+            self.state.missing_since = now
+        elif now - self.state.missing_since > self.missing_alert_s and not self.state.missing_reported:
+            self.state.missing_reported = True
+            self._dongle_alert(-1)
+
+    def _note_device_back(self):
+        self.state.missing_since = 0.0
+        if self.state.missing_reported:
+            self.state.missing_reported = False
+            self._dongle_alert(0)
+
+    def _dongle_alert(self, resets: int):
+        """Same channel as the hung-dongle alarm of the SDR manager: -1 = missing, 0 = back."""
+        on_dead = getattr(self.sdr, "on_dead", None)
+        if on_dead:
+            on_dead(resets)
 
     # --------------------------------------------------- action selection
     def _choose_action(self):
@@ -184,8 +226,7 @@ class Scheduler:
         pass_action = self._pending_pass(now)
         # c) emergency target (highest priority) when due
         emerg = self.by_key.get("emergency")
-        emerg_due = bool(emerg and emerg.enabled and not self.is_muted(emerg.CATEGORY)
-                         and emerg.check_tools() and emerg.wants_slot(now))
+        emerg_due = bool(emerg and emerg.enabled and emerg.check_tools() and emerg.wants_slot(now))
         # Priority: emergency > satellite pass > boost > normal
         # (an active pass is not interrupted for the short emergency check)
         if emerg_due and not (pass_action and pass_action[2] == "active"):
@@ -200,12 +241,12 @@ class Scheduler:
                 self.boosts.pop(key, None)
                 continue
             t = self.by_key.get(key)
-            if t and t.enabled and not self.is_muted(t.CATEGORY) and t.wants_slot(now):
+            if t and t.enabled and not self._mute_skips(t) and t.wants_slot(now):
                 return ("target", t, "boost")
         # e) normal cycle: the proportionally latest due target
         candidates = []
         for t in self.targets:
-            if not t.enabled or self.is_muted(t.CATEGORY):
+            if not t.enabled or self._mute_skips(t):
                 continue
             if t.CLASS == "pass":
                 continue  # satellite/ISS: only inside the TLE window (_pending_pass)
@@ -234,7 +275,7 @@ class Scheduler:
             return ("target", candidates[0][1], "normal")
         # f) targets without a device (radiosonde auto_rx) — run when idle
         for t in self.targets:
-            if t.enabled and not self.is_muted(t.CATEGORY) and not t.needs_device() and t.wants_slot(now):
+            if t.enabled and not self._mute_skips(t) and not t.needs_device() and t.wants_slot(now):
                 return ("target", t, "idle")
         return None
 
@@ -242,7 +283,7 @@ class Scheduler:
         """Return the nearest satellite/ISS pass as (rise, target, 'active'|'soon') or None."""
         best = None
         for t in self.targets:
-            if t.CLASS != "pass" or not t.enabled or self.is_muted(t.CATEGORY):
+            if t.CLASS != "pass" or not t.enabled or self._mute_skips(t):
                 continue
             if not t.check_tools():
                 continue
@@ -261,6 +302,18 @@ class Scheduler:
         else:
             self.state.next_pass_info = ""
         return None
+
+    def _next_pass_start(self, now: float) -> float:
+        """When a satellite/ISS pass needs the dongle next (inf: no pass known)."""
+        start = float("inf")
+        for t in self.targets:
+            if t.CLASS != "pass" or not t.enabled or self._mute_skips(t) or not t.check_tools():
+                continue
+            win = t.next_window(now)
+            retry = getattr(t, "pass_retry_after", 0.0)
+            if win and retry <= win[1]:  # later than the end: this pass is finished
+                start = min(start, max(win[0] - self.pass_lead_s, retry))
+        return start
 
     def _set_next(self, candidates):
         if len(candidates) > 1:
@@ -287,12 +340,12 @@ class Scheduler:
         _, target, reason = action
         duration = self._duration_for(target, reason)
         self._slot_stop.clear()
+        run_id = self.st.run_start(target.KEY, reason)  # before last_run: if it fails the target keeps its turn
         self.state.current_target = target.KEY
         self.state.current_name = target.display_name()
         self.state.current_freq_text = target.band_label
         self.state.current_since = time.time()
         target.last_run = time.time()
-        run_id = self.st.run_start(target.KEY, reason)
         before = target.event_count
         try:
             with self.sdr.lease(target.KEY):
@@ -305,8 +358,8 @@ class Scheduler:
             except Exception:
                 pass
         finally:
-            self.st.run_end(run_id, target.event_count - before, None)
             self.state.current_target = ""
+            self.st.run_end(run_id, target.event_count - before, None)
 
     def _run_adhoc(self, req):
         self.state.current_target = "adhoc"
@@ -349,12 +402,16 @@ class Scheduler:
             self._submit(ev)
 
     def _duration_for(self, target, reason) -> float:
+        now = time.time()
         if reason == "uydu":
-            win = target.next_window(time.time())
+            win = target.next_window(now)
             if win:
-                rise, sett = win
-                return max(self.min_slot_s, min(sett - time.time(), sett - rise) + 5)
-        return max(self.min_slot_s, target.dwell_s)
+                return max(self.min_slot_s, win[1] - now + 5)  # to the end, also when started early
+        duration = target.dwell_s
+        if reason != "acil":
+            # a slot is not interrupted for a pass, so it has to end before the pass begins
+            duration = min(duration, self._next_pass_start(now) - now)
+        return max(self.min_slot_s, duration)
 
     # assigned by the application: ad-hoc recorder and transcription routing
     _recorder = None

@@ -20,6 +20,8 @@ import tempfile
 import wave
 from pathlib import Path
 
+from .storage import ErrorThrottle
+
 
 class TranscriptionResult:
     def __init__(self, text: str = "", language: str | None = None, status: str = "empty", detail: str = ""):
@@ -228,11 +230,15 @@ class TranscriptionWorker:
     them here. The worker transcribes WITHOUT holding the dongle (own thread),
     fills the event's summary/transcript and hands it to the Dispatcher (audio
     and text go out in the same message thread). Without an engine the event is
-    forwarded directly.
+    forwarded directly. This queue is in memory only: stop() hands what is left in
+    it to the Dispatcher without text, whose queue survives a restart.
     """
+
+    STOP_WAIT_S = 5.0   # for the transcription in progress; systemd kills the service after 25 s
 
     def __init__(self, transcriber: "Transcriber", dispatcher, storage, logger):
         import queue
+        import threading
         self.transcriber = transcriber
         self.dispatcher = dispatcher
         self.st = storage
@@ -240,6 +246,9 @@ class TranscriptionWorker:
         self._q: "queue.Queue" = queue.Queue()
         self._stop = False
         self._thread = None
+        self._lock = threading.Lock()
+        self._current = None   # the event being transcribed
+        self._errors = ErrorThrottle(logger)
 
     def start(self):
         import threading
@@ -250,12 +259,29 @@ class TranscriptionWorker:
         self._stop = True
         self._q.put(None)
         if self._thread:
-            self._thread.join(timeout=10)
+            self._thread.join(timeout=self.STOP_WAIT_S)
+        left = [self._take_current()]
+        while not self._q.empty():
+            left.append(self._q.get_nowait())
+        for ev in left:
+            if ev is not None:
+                self.log.info("recording goes out without transcription: %s", ev.event_type)
+                self._forward(ev)
+
+    def _forward(self, event):
+        if event.transcript_status == "pending":
+            event.transcript_status = "none"
+        self.dispatcher.submit(event)
+
+    def _take_current(self):
+        """The event in progress, only once: either the worker or stop() hands it over."""
+        with self._lock:
+            ev, self._current = self._current, None
+            return ev
 
     def submit(self, event):
-        if not self.transcriber or not self.transcriber.available:
-            event.transcript_status = "none"
-            self.dispatcher.submit(event)
+        if self._stop or not self.transcriber or not self.transcriber.available:
+            self._forward(event)
             return
         self._q.put(event)
 
@@ -264,13 +290,18 @@ class TranscriptionWorker:
             ev = self._q.get()
             if ev is None:
                 break
+            self._current = ev
             try:
                 self._process(ev)
             except Exception as e:
                 self.log.warning("transcription worker error: %s", e)
                 ev.transcript_status = "failed"
-            finally:
-                self.dispatcher.submit(ev)
+            try:
+                ev = self._take_current()
+                if ev is not None:
+                    self.dispatcher.submit(ev)
+            except Exception as e:
+                self._errors.report("transcribed event not handed over", e)
 
     def _process(self, ev):
         audio_att = next((a for a in ev.attachments if a.kind in ("voice", "audio")), None)

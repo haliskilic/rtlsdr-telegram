@@ -39,7 +39,8 @@ sdr:
   serial: ""                        # birden fazla dongle varsa seri no ile seçim
   sample_rate: 2400000
   gain: 40                          # dB; "auto" = AGC
-  ppm: 0                            # frekans düzeltmesi (rtl_test -p ile ölçülür)
+  ppm: 0                            # dongle kristalinin hatası; ölçümü README.tr.md "Frekans düzeltmesi"
+                                    # bölümünde (rtl_test -p tek başına güvenilir değil). readsb kullanmaz
   bias_tee: false                   # anten besleme (yalnız destekleyen dongle)
 
 # ------------------------------------------------------ Zamanlayıcı (tek dongle)
@@ -123,8 +124,9 @@ targets:
     period_s: 300
     gain: auto
     low_alt_ft: 3000                # bu irtifanın altı "alçak uçuş" işaretlenir
-    report_mode: summary            # summary: slot sonunda tek özet (yoğun bölge için) | each: her yeni uçak ayrı
-    report_nearby_km: 8             # bu mesafedeki yeni/alçak uçaklar her kipte ayrı mesaj alır
+    report_mode: summary            # summary: slot sonunda tek özet (yoğun bölge için) | each: her yeni uçak ayrı | none: yok
+    report_nearby_km: 8             # bu mesafedeki yeni/alçak uçaklar her kipte ayrı mesaj alır, 0 = kapalı
+    # Squawk 7500/7600/7700 her zaman alarm üretir; günlük özet bütün uçakları sayar
 
   # 2) ACARS/VDL2 (uçak veri mesajları) — acarsdec + dumpvdl2
   acars:
@@ -139,8 +141,8 @@ targets:
     enabled: true
     dwell_s: 90
     period_s: 300
-    report_mode: summary            # summary | each (Marmara gibi yoğun sularda summary önerilir)
-    report_nearby_km: 5             # yeni ve bu kadar yakın gemiler ayrı mesaj alır
+    report_mode: summary            # summary | each | none (Marmara gibi yoğun sularda summary önerilir)
+    report_nearby_km: 5             # yeni ve bu kadar yakın gemiler ayrı mesaj alır, 0 = kapalı
     # AIS-SART / MOB / EPIRB-AIS (MMSI 970/972/974) otomatik ACİL alarm üretir
 
   # 4) Radyosonda (400–406 MHz) — tespit + radiosonde_auto_rx telemetri
@@ -236,6 +238,7 @@ targets:
     enabled: true
     priority: 2
     min_elevation: 20
+    report_empty_passes: false      # true: görüntüsüz geçişler için de mesaj gönder
     gain: auto
     satellites:
       - {name: "METEOR-M2 3", norad: 57166, freq_mhz: 137.9, pipeline: "meteor_m2-x_lrpt"}
@@ -246,6 +249,7 @@ targets:
     enabled: true
     priority: 2
     min_elevation: 15
+    report_empty_passes: false      # true: yayın duyulmayan geçişler için de mesaj gönder
     mode: voice                     # voice | sstv | aprs
     transcribe_language: en
     sstv_decoder_cmd: ""            # örn. "sstv -d {wav} -o {outdir}/img.png"  (kuruluysa)

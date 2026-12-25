@@ -38,7 +38,8 @@ sdr:
   serial: ""                        # select by serial when several dongles are present
   sample_rate: 2400000
   gain: 40                          # dB, or "auto" for AGC
-  ppm: 0                            # frequency correction (measure with rtl_test -p)
+  ppm: 0                            # crystal error of the dongle; README, "Frequency correction", shows how to
+                                    # measure it (rtl_test -p alone is not reliable). Not used by readsb
   bias_tee: false                   # antenna power (supported dongles only)
 
 # ------------------------------------------------------ Scheduler (one dongle)
@@ -122,8 +123,9 @@ targets:
     period_s: 300
     gain: auto
     low_alt_ft: 3000                # below this altitude = "low altitude"
-    report_mode: summary            # summary: one message per slot | each: every new aircraft
-    report_nearby_km: 8             # new/low aircraft within this distance always get their own message
+    report_mode: summary            # summary: one message per slot | each: every new aircraft | none
+    report_nearby_km: 8             # new/low aircraft within this distance get their own message, 0 = off
+    # Squawk 7500/7600/7700 always raises an alarm; the daily summary counts all aircraft
 
   # 2) ACARS/VDL2 (aircraft data messages) — acarsdec + dumpvdl2
   acars:
@@ -139,8 +141,8 @@ targets:
     enabled: true
     dwell_s: 90
     period_s: 300
-    report_mode: summary            # summary | each
-    report_nearby_km: 5             # new vessels within this distance get their own message
+    report_mode: summary            # summary | each | none
+    report_nearby_km: 5             # new vessels within this distance get their own message, 0 = off
     # AIS-SART / MOB / EPIRB-AIS (MMSI 970/972/974) always raise an EMERGENCY alarm
 
   # 4) Radiosondes (400–406 MHz) — detection + optional radiosonde_auto_rx telemetry
@@ -234,6 +236,7 @@ targets:
     enabled: true
     priority: 2
     min_elevation: 20
+    report_empty_passes: false      # true: also a message for a pass without images
     gain: auto
     satellites:
       - {name: "METEOR-M2 3", norad: 57166, freq_mhz: 137.9, pipeline: "meteor_m2-x_lrpt"}
@@ -244,6 +247,7 @@ targets:
     enabled: true
     priority: 2
     min_elevation: 15
+    report_empty_passes: false      # true: also a message for a pass without a transmission
     mode: voice                     # voice | sstv | aprs
     transcribe_language: en
     sstv_decoder_cmd: ""            # e.g. "sstv -d {wav} -o {outdir}/img.png" when installed

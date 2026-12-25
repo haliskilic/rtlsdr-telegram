@@ -6,5 +6,5 @@ bands, Meteor-M, ISS, Inmarsat, spectrum anomalies), posts events to one topic
 of a Telegram group with structured headers and transcribes audio recordings.
 """
 
-__version__ = "1.0.0"
+__version__ = "1.1.0"
 __all__ = ["__version__"]

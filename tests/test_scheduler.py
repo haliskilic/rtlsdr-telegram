@@ -71,12 +71,17 @@ def test_emergency_wins():
 
 
 def test_mute_skips_category():
+    ism = FakeTarget("ism", Category.ISM, prio=5, period=0)
+    sched, st = _sched([ism])
+    assert sched.mute("ISM")
+    assert sched._choose_action() is None  # ism susturuldu → başka aday yok
+
+
+def test_mute_cannot_stop_emergency():
     emerg = FakeTarget("emergency", Category.ACIL, prio=0, period=0)
     sched, st = _sched([emerg])
-    sched.mute("Acil Durum")
-    action = sched._choose_action()
-    # acil susturuldu → başka aday yok
-    assert action is None or action[1].KEY != "emergency"
+    assert not sched.mute("Acil Durum")
+    assert sched._choose_action()[1].KEY == "emergency"
 
 
 def test_boost_brings_forward():

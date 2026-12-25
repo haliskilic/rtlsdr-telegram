@@ -347,11 +347,13 @@ Konunuzda `/durum` (veya `/status`) yazın; sistem durumu gelmeli. `/liste`, `/g
 
 ```bash
 cd rtlsdr-telegram && git pull
-sudo cp -r rtlsdr_telegram tools run.py requirements.txt /opt/rtlsdr-telegram/
-sudo /opt/rtlsdr-telegram/venv/bin/pip install -r requirements.txt
-sudo systemctl restart rtlsdr-telegram
+sudo bash tools/deploy.sh                    # ya da: tools/deploy.sh yeni-config.yaml
 ```
-`config.yaml`, veritabanı ve kayıtlarınıza dokunulmaz.
+Betik veritabanını, `config.yaml` dosyasını ve çalışan kodu `/opt/rtlsdr-telegram-backup/<tarih>`
+klasörüne yedekler, kodu değiştirir ve servisi yeniden başlatır. Sonra 3 dakika izler: servis yeniden
+başlarsa, hata yazarsa ya da hiçbir hedef çalışması bitmezse eski kod ve eski `config.yaml` geri gelir.
+Veritabanı ve kayıtlar yerinde kalır. Yeni sürüm başka bir Python paketi istiyorsa betik hiçbir şeyi
+değiştirmeden durur ve `pip` komutunu yazar.
 
 ---
 
@@ -366,6 +368,8 @@ sudo systemctl restart rtlsdr-telegram
 | `/durum` "Yetkiniz yok" diyor | Yanıttaki kullanıcı kimliğini `telegram.admins`'e ekleyin, yeniden başlatın. |
 | Ses bantlarında yalnız statik kaydediliyor | Anten zayıf. `min_dynamics_db`/`threshold_dbfs` artırın veya kategoriyi susturun. |
 | Pi'de CPU yüksek | `transcription.model: tiny` veya `engine: none`; `spectrum.period_s` artırın. |
+| ADS-B çalışıyor ama AIS, ACARS ve ses hiçbir şey almıyor | Dongle'ın kristali sapmış; `sdr.ppm` değerini ölçüp yazın (README.tr.md, "Frekans düzeltmesi"). |
+| Günlükte `database not usable` | Disk dolu ya da `data/rtlsdr.db` bozuk. Yer açın veya yedeği geri koyun; program dakikada bir yeniden dener. |
 | Uydu geçişi yok | TLE indirilemedi; interneti kontrol edin. Düzelince `/gecisler` takvimi gösterir. |
 | Disk doluyor | `paths.retention_months` küçültün; disk koruması %10 boşluğun altında kayıtları budar. |
 

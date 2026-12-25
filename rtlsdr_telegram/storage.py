@@ -1,5 +1,5 @@
 """SQLite persistence: events, send queue, device registry, recordings,
-target run history and error log.
+target run history, hourly values for the daily summary and error log.
 
 A single connection guarded by a lock makes it safe for the worker threads
 (dispatcher, scheduler, targets) that all write concurrently.
@@ -7,13 +7,14 @@ A single connection guarded by a lock makes it safe for the worker threads
 from __future__ import annotations
 
 import json
+import logging
 import sqlite3
 import threading
 import time
 from pathlib import Path
 from typing import Any, Iterable
 
-from .events import Event
+from .events import Event, PRIO_EMERGENCY
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS events (
@@ -92,7 +93,49 @@ CREATE TABLE IF NOT EXISTS errors (
     message TEXT
 );
 CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT);
+CREATE TABLE IF NOT EXISTS tallies (
+    hour INTEGER NOT NULL,
+    key TEXT NOT NULL,
+    keep TEXT NOT NULL,
+    value REAL NOT NULL,
+    info TEXT,
+    PRIMARY KEY (hour, key)
+);
 """
+
+
+class ErrorThrottle:
+    """Logs the same error at most once per `every_s`: a full disk or a locked database fails
+    again every few seconds, and the log is on the same disk. Only the first report of an
+    error that does not come from the database carries a traceback."""
+
+    def __init__(self, logger, every_s: float = 60.0):
+        self.log = logger
+        self.every_s = every_s
+        self._last: dict[str, float] = {}
+
+    def report(self, where: str, e: BaseException) -> None:
+        text = f"{where}: {type(e).__name__}: {e}"
+        now = time.monotonic()
+        last = self._last.get(text)
+        if last is not None and now - last < self.every_s:
+            return
+        if len(self._last) > 100:
+            self._last.clear()
+        self._last[text] = now
+        trace = e if last is None and not isinstance(e, sqlite3.Error) else None
+        self.log.error("%s", text, exc_info=trace)
+
+
+def _join(keep: str, old: tuple[float, str], new: tuple[float, str]) -> tuple[float, str]:
+    """Join two (value, info) pairs by the keep rule of Storage.tally()."""
+    if keep == "sum":
+        return old[0] + new[0], new[1] or old[1]
+    if keep == "min":
+        return old if old[0] <= new[0] else new
+    if keep == "max":
+        return old if old[0] >= new[0] else new
+    return new
 
 
 class Storage:
@@ -100,6 +143,7 @@ class Storage:
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
+        self._errors = ErrorThrottle(logging.getLogger("rtlsdr.db"))
         self._conn = sqlite3.connect(str(self.path), check_same_thread=False, timeout=30)
         self._conn.row_factory = sqlite3.Row
         with self._lock:
@@ -127,9 +171,17 @@ class Storage:
 
     def _exec(self, sql: str, params: Iterable = ()) -> sqlite3.Cursor:
         with self._lock:
-            cur = self._conn.execute(sql, tuple(params))
-            self._conn.commit()
-            return cur
+            try:
+                cur = self._conn.execute(sql, tuple(params))
+                self._conn.commit()
+                return cur
+            except sqlite3.Error:
+                # a write whose commit failed would go in with the next one, and the caller tries again
+                try:
+                    self._conn.rollback()
+                except sqlite3.Error:
+                    pass
+                raise
 
     def _query(self, sql: str, params: Iterable = ()) -> list[sqlite3.Row]:
         with self._lock:
@@ -168,9 +220,12 @@ class Storage:
         return [(r["k"] or "—", r["n"]) for r in rows]
 
     def top_events(self, t0: float, t1: float, n: int = 5) -> list[sqlite3.Row]:
+        """Notable events: emergencies first, then at most one row per event type."""
+        order = "priority ASC, COALESCE(signal_value,-999) DESC, ts DESC"
         return self._query(
-            "SELECT * FROM events WHERE ts>=? AND ts<? AND category!='system' "
-            "ORDER BY priority ASC, COALESCE(signal_value,-999) DESC, ts DESC LIMIT ?", (t0, t1, n))
+            f"SELECT * FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY event_type ORDER BY {order}) AS nth "
+            "FROM events WHERE ts>=? AND ts<? AND category!='system') "
+            f"WHERE priority<=? OR nth=1 ORDER BY {order} LIMIT ?", (t0, t1, PRIO_EMERGENCY, n))
 
     def audio_total_s(self, t0: float, t1: float) -> float:
         rows = self._query("SELECT COALESCE(SUM(duration_s),0) AS s FROM recordings WHERE ts>=? AND ts<?", (t0, t1))
@@ -292,9 +347,42 @@ class Storage:
         self._exec("UPDATE target_runs SET ended=?, events=?, error=? WHERE id=?", (time.time(), events, error, run_id))
 
     def runtime_by_target(self, t0: float, t1: float) -> list[tuple[str, float, int]]:
-        rows = self._query("SELECT target, SUM(COALESCE(ended, ?)-started) AS s, SUM(events) AS e FROM target_runs "
-                           "WHERE started>=? AND started<? GROUP BY target ORDER BY s DESC", (time.time(), t0, t1))
+        """(target, seconds, events) of the finished runs. A run without an end was cut off by a
+        crash or is still going; counting it up to now would add hours of listening."""
+        rows = self._query("SELECT target, SUM(ended-started) AS s, SUM(events) AS e FROM target_runs "
+                           "WHERE ended IS NOT NULL AND started>=? AND started<? GROUP BY target ORDER BY s DESC", (t0, t1))
         return [(r["target"], float(r["s"] or 0), int(r["e"] or 0)) for r in rows]
+
+    # ------------------------------------------- hourly values (daily summary)
+    def tally(self, key: str, value: float, info: str = "", keep: str = "last") -> None:
+        """Keep one value per hour and key. Never raises: a statistic must not stop a target.
+
+        `keep` joins the value with the one already there: "last" | "min" | "max" | "sum".
+        With min/max `info` stays the text of the winning value."""
+        try:
+            if keep not in ("last", "min", "max", "sum"):
+                raise ValueError(f"unknown keep rule {keep!r} for {key!r}")
+            new = (float(value), str(info or ""))
+            hour = int(time.time() // 3600)
+            with self._lock:
+                row = self._conn.execute("SELECT value, info FROM tallies WHERE hour=? AND key=?", (hour, key)).fetchone()
+                if row is not None:
+                    new = _join(keep, (row["value"], row["info"]), new)
+                self._exec("INSERT OR REPLACE INTO tallies (hour,key,keep,value,info) VALUES (?,?,?,?,?)",
+                           (hour, key, keep, *new))
+        except Exception as e:
+            self._errors.report("tally not stored", e)
+
+    def tallies(self, since: float, until: float | None = None) -> dict[str, tuple[float, str]]:
+        """{key: (value, info)} of the hours between `since` and `until` (None: no end), joined by
+        each key's keep rule. Hours are whole: one that is partly inside counts in full."""
+        rows = self._query("SELECT * FROM tallies WHERE hour>=? AND hour*3600<? ORDER BY hour",
+                           (int(since // 3600), float("inf") if until is None else until))
+        out: dict[str, tuple[float, str]] = {}
+        for r in rows:
+            new = (float(r["value"]), r["info"] or "")
+            out[r["key"]] = _join(r["keep"], out[r["key"]], new) if r["key"] in out else new
+        return out
 
     # ------------------------------------------------------------------ errors
     def log_error(self, target: str, message: str) -> None:
@@ -336,6 +424,7 @@ class Storage:
         self._exec("DELETE FROM events WHERE ts<?", (cutoff,))
         self._exec("DELETE FROM target_runs WHERE started<?", (cutoff,))
         self._exec("DELETE FROM errors WHERE ts<?", (cutoff,))
+        self._exec("DELETE FROM tallies WHERE hour<?", (int(cutoff // 3600),))
         self._exec("DELETE FROM queue WHERE attempts>=20")
         reg_cutoff = time.time() - retention_days * max(1, registry_multiplier) * 86400
         self._exec("DELETE FROM registry WHERE last_seen<? AND kind IN "
