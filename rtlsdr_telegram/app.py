@@ -2,19 +2,22 @@
 
 Builds all components, connects them, starts them and shuts down cleanly on a
 signal. A crashing target/component does not affect the others (spec section 9);
-errors are logged.
+errors are logged. If a worker thread dies all the same, the program leaves with an
+error code so that the service manager starts it again.
 """
 from __future__ import annotations
 
 import os
 import signal
+import sqlite3
 import threading
 import time
 from datetime import datetime, timezone
 
+from . import __version__
 from .config import Config, load_config
 from .logging_setup import setup_logging
-from .storage import Storage
+from .storage import ErrorThrottle, Storage
 from .sdr import SdrManager
 from .audio import AudioRecorder
 from .sdr.receiver import GainCalibrator
@@ -40,6 +43,11 @@ def _ensure_home() -> None:
 
 
 class Application:
+    DB_RETRY_S = 60.0       # between two attempts to open a broken database at startup
+    MIN_UPTIME_S = 600.0    # a dead worker thread does not restart the program more often than this
+    TMP_DIR_AGE_S = 86400   # folders in data/tmp belong to one slot; older ones are left over
+    CLOSING_S = 5.0         # for the closing message; systemd kills the service 25 s after "stop"
+
     def __init__(self, config_path: str | None = None):
         _ensure_home()
         self.cfg: Config = load_config(config_path)
@@ -49,11 +57,17 @@ class Application:
         self.start_time = time.time()
         self._stop = threading.Event()
         self.components: list = []
+        self.exit_code = 0
+        self._errors = ErrorThrottle(self.log)
+        self._dead = ""
+        self._dongle_down = False
+        self._tmp_cleaner: threading.Thread | None = None
 
     # --------------------------------------------------------------- kurulum
     def build(self):
         cfg = self.cfg
-        self.log.info("=== rtlsdr-telegram starting (platform: %s, language: %s) ===", cfg.platform, self.language)
+        self.log.info("=== rtlsdr-telegram %s starting (platform: %s, language: %s) ===",
+                      __version__, cfg.platform, self.language)
         problems = cfg.validate()
         if problems:
             for p in problems:
@@ -61,10 +75,7 @@ class Application:
             if not cfg.get("telegram.token") or not cfg.get("telegram.chat_id"):
                 raise SystemExit("Telegram token/chat_id missing — fill in config.yaml.")
 
-        self.storage = Storage(cfg.data_dir / "rtlsdr.db")
-        migrated = self.storage.migrate_categories(LEGACY_TR_TO_KEY)
-        if migrated:
-            self.log.info("migrated %d legacy category values", migrated)
+        self.storage = self._open_storage()
         # per-tool log rotation limits from config
         from . import proc as _proc
         _proc.LOG_MAX_BYTES = int(float(cfg.get("paths.tool_log_max_mb", 5)) * 1024 * 1024)
@@ -104,6 +115,24 @@ class Application:
 
         self.components = [self.dispatcher, self.tworker, self.scheduler, self.commands, self.summary]
 
+    def _open_storage(self) -> Storage:
+        """Open the database. While it cannot be used wait here: leaving would only make the
+        service manager start the program again every few seconds."""
+        while True:
+            storage = None
+            try:
+                storage = Storage(self.cfg.data_dir / "rtlsdr.db")
+                migrated = storage.migrate_categories(LEGACY_TR_TO_KEY)
+                if migrated:
+                    self.log.info("migrated %d legacy category values", migrated)
+                storage.kv_set("alive_ts", time.time())  # can it be written to?
+                return storage
+            except sqlite3.Error as e:
+                self.log.error("database not usable, next attempt in %.0f s: %s", self.DB_RETRY_S, e)
+                if storage:
+                    storage.close()
+            self._stop.wait(self.DB_RETRY_S)
+
     # --------------------------------------------------------------- run
     def run(self):
         self.build()
@@ -136,7 +165,7 @@ class Application:
             if not ok:
                 missing.append(f"{x.KEY} ({msg})")
         lines = [
-            f"🟢 <b>{t('sys.started_title')}</b>",
+            f"🟢 <b>{t('sys.started_title')}</b> · v{__version__}",
             f"{t('sys.station')}: {self.cfg.get('station.name', '—')}",
             f"{t('sys.platform')}: {self.cfg.platform}",
             f"{t('sys.dongle')}: {'✅ ' + dev.detail if dev.present else '❌ ' + t('sys.dongle_missing')}",
@@ -178,13 +207,41 @@ class Application:
                 if heartbeat_h > 0 and now - last_heartbeat > heartbeat_h * 3600:
                     last_heartbeat = now
                     self._heartbeat()
+                if self._worker_died():
+                    self.exit_code = 1
+                    break
                 self._stop.wait(30)
         finally:
             self.shutdown()
 
+    def _worker_died(self) -> bool:
+        """Second safety net: the loops of the components survive errors by themselves. True if a
+        thread ended all the same and a restart helps: not while the database fails, and not
+        in the first minutes, or the service would restart in a loop."""
+        dead = ", ".join(type(c).__name__ for c in self.components
+                         if getattr(c, "_thread", None) and not c._thread.is_alive())
+        if not dead:
+            return False
+        if dead != self._dead:
+            self._dead = dead
+            self.log.error("worker thread died: %s", dead)
+        if time.time() - self.start_time < self.MIN_UPTIME_S:
+            return False
+        try:
+            self.storage.kv_set("alive_ts", time.time())
+        except sqlite3.Error as e:
+            self._errors.report("no restart while the database fails", e)
+            return False
+        self.log.error("leaving with an error code so that the service is restarted")
+        return True
+
     def _dongle_alert(self, resets: int):
-        """The receiver is deaf although it is plugged in; tell the user once, and when it is back."""
-        key = "sys.dongle_dead" if resets else "sys.dongle_back"
+        """Tell the user once when the receiver is deaf although it is plugged in (resets > 0) or
+        cannot be found (-1), and once when it is back (0)."""
+        if not resets and not self._dongle_down:
+            return  # both the scheduler (found again) and the SDR manager (data again) report the return
+        self._dongle_down = bool(resets)
+        key = "sys.dongle_dead" if resets > 0 else "sys.dongle_gone" if resets else "sys.dongle_back"
         ev = Event(t(key), Category.SISTEM, summary=t(key), body=t(key + "_body"),
                    priority=PRIO_IMPORTANT, target="system")
         self.dispatcher.submit(ev)
@@ -215,22 +272,53 @@ class Application:
                         removed += 1
                 except OSError:
                     pass
-            # files not tracked in the DB (waterfall/satellite PNG, temp WAV) — by mtime
+            # files not tracked in the DB (waterfall/satellite PNG) — by mtime
             cutoff = time.time() - retention_days * 86400
-            for base in (self.cfg.recordings_dir, self.cfg.data_dir / "tmp"):
-                try:
-                    for f in base.rglob("*"):
-                        if f.is_file() and f.stat().st_mtime < cutoff:
-                            f.unlink()
-                            removed += 1
-                except OSError:
-                    pass
+            try:
+                for f in self.cfg.recordings_dir.rglob("*"):
+                    if f.is_file() and f.stat().st_mtime < cutoff:
+                        f.unlink()
+                        removed += 1
+            except OSError:
+                pass
             if removed:
                 self.log.info("cleanup: %d old files deleted", removed)
+            if not (self._tmp_cleaner and self._tmp_cleaner.is_alive()):
+                # own thread: thousands of folders may have piled up, nothing waits for them
+                self._tmp_cleaner = threading.Thread(target=self._clean_tmp, args=(cutoff,),
+                                                     name="tmp-cleanup", daemon=True)
+                self._tmp_cleaner.start()
             self._disk_guard()
             self._maybe_vacuum()
         except Exception as e:
             self.log.warning("cleanup error: %s", e)
+
+    def _clean_tmp(self, file_cutoff: float):
+        """data/tmp only: delete folders older than a day with their content, files by retention."""
+        import shutil
+        dir_cutoff = time.time() - self.TMP_DIR_AGE_S
+        removed, failed = 0, []
+        for e in list(os.scandir(self.cfg.data_dir / "tmp")):
+            if self._stop.is_set():
+                break
+            try:
+                mtime = e.stat(follow_symlinks=False).st_mtime
+                if e.is_dir(follow_symlinks=False):
+                    if mtime >= dir_cutoff:
+                        continue
+                    shutil.rmtree(e.path)
+                else:
+                    if mtime >= file_cutoff:
+                        continue
+                    os.unlink(e.path)
+                removed += 1
+                self._stop.wait(0.005)  # leave the disk to the recordings
+            except OSError as err:
+                failed.append(str(err))
+        if removed:
+            self.log.info("cleanup: %d old entries deleted from data/tmp", removed)
+        if failed:
+            self.log.warning("cleanup: %d entries in data/tmp could not be deleted (%s)", len(failed), failed[0])
 
     def _disk_guard(self):
         """Below min_free_disk_pct: prune the oldest recordings until above threshold; warn once a day."""
@@ -282,18 +370,12 @@ class Application:
 
     def shutdown(self):
         self.log.info("stopping components…")
-        try:
-            if self.cfg.get("telegram.startup_message", True):
-                self.client.send_message(self.cfg.get("telegram.chat_id"),
-                                         f"🔴 <b>{t('sys.stopping')}</b>",
-                                         thread_id=self.cfg.get("telegram.thread_id") or None, silent=True)
-        except Exception:
-            pass
         for comp in reversed(self.components):
             try:
                 comp.stop()
             except Exception as e:
                 self.log.warning("stop error (%s): %s", comp, e)
+        self._closing_message()
         try:
             self.client.close()
         except Exception:
@@ -303,6 +385,24 @@ class Application:
         except Exception:
             pass
         self.log.info("=== stopped ===")
+
+    def _closing_message(self):
+        """Last and with one attempt: an unreachable network must not use up the time that systemd
+        gives the components to stop. The thread also limits what the HTTP timeout does not (DNS)."""
+        if not self.cfg.get("telegram.startup_message", True):
+            return
+
+        def send():
+            try:
+                self.client.send_message(self.cfg.get("telegram.chat_id"), f"🔴 <b>{t('sys.stopping')}</b>",
+                                         thread_id=self.cfg.get("telegram.thread_id") or None, silent=True,
+                                         attempts=1, timeout=self.CLOSING_S)
+            except Exception as e:
+                self.log.info("closing message not sent: %s", e)
+
+        th = threading.Thread(target=send, name="closing-message", daemon=True)
+        th.start()
+        th.join(self.CLOSING_S)
 
 
 def main(argv=None):
@@ -320,7 +420,7 @@ def main(argv=None):
 
     app = Application(args.config)
     app.run()
-    return 0
+    return app.exit_code
 
 
 def _run_check(config_path):
@@ -329,7 +429,7 @@ def _run_check(config_path):
     cfg.ensure_dirs()
     log = setup_logging(cfg.log_dir, "INFO")
     set_language(cfg.get("language", "en"))
-    print(f"Platform: {cfg.platform}  Language: {cfg.get('language', 'en')}")
+    print(f"rtlsdr-telegram {__version__}  Platform: {cfg.platform}  Language: {cfg.get('language', 'en')}")
     print("Configuration problems:", cfg.validate() or "none")
     sdr = SdrManager(cfg, log)
     info = sdr.probe()

@@ -7,17 +7,21 @@
 - Emergency events (lowest priority number) jump the queue (ORDER BY priority).
 - When the network is down sending fails; the event stays queued and is retried
   when connectivity returns (spec section 9).
+- When the database fails, new events wait in memory and nothing is sent twice.
 - Sending is rate limited (telegram.min_interval_s). Only the configured chat
   (or an admin's command context) is ever written to.
 """
 from __future__ import annotations
 
 import os
+import sqlite3
 import threading
 import time
+from collections import deque
 from zoneinfo import ZoneInfo
 
 from .events import Event, Category, PRIO_EMERGENCY
+from .storage import ErrorThrottle
 from .telegram import TelegramClient, TelegramError
 
 
@@ -42,6 +46,10 @@ class Dispatcher:
         self._wake = threading.Event()
         self._thread: threading.Thread | None = None
         self._last_send = 0.0
+        self.error_wait_s = 10.0
+        self._errors = ErrorThrottle(logger)
+        self._refused: deque[Event] = deque(maxlen=500)  # events the database did not take yet
+        self._ahead: dict[int, Event] = {}               # progress that could not be written to the queue row
         self.online = True
         self.sent_count = 0
         self.transcriber = None  # assigned by the application
@@ -57,60 +65,108 @@ class Dispatcher:
         self._wake.set()
         if self._thread:
             self._thread.join(timeout=10)
+        try:
+            self._store_refused()
+        except Exception as e:
+            self._errors.report("events lost at shutdown", e)
 
     def submit(self, ev: Event) -> None:
-        """Append the event to the persistent queue and wake the sender."""
+        """Append the event to the persistent queue and wake the sender. While the database
+        fails the event waits in memory; the caller is not disturbed."""
         try:
-            if ev.category != Category.SISTEM:
-                self.st.insert_event(ev)
-        except Exception as e:
-            self.log.warning("event could not be stored: %s", e)
-        self.st.queue_push(ev)
+            self._store(ev)
+        except sqlite3.Error as e:
+            self._refused.append(ev)
+            self._errors.report("queue not writable, event kept in memory", e)
         self._wake.set()
+
+    def _store(self, ev: Event) -> None:
+        failed = None
+        if ev.category != Category.SISTEM and not ev.db_id:
+            try:
+                self.st.insert_event(ev)
+            except Exception as e:
+                failed = e
+        self.st.queue_push(ev)
+        if failed:
+            self._errors.report("event could not be stored", failed)
+
+    def _store_refused(self) -> None:
+        while self._refused:
+            ev = self._refused.popleft()
+            try:
+                self._store(ev)
+            except sqlite3.Error:
+                self._refused.appendleft(ev)
+                raise
 
     # ---------------------------------------------------------------- loop
     def _loop(self) -> None:
         while not self._stop.is_set():
-            item = self.st.queue_pop()
-            if item is None:
-                self._wake.wait(timeout=5)
-                self._wake.clear()
-                continue
-            qid, ev, attempts = item
-            # rate limiting (except emergencies)
-            if ev.priority > PRIO_EMERGENCY:
-                gap = self.min_interval - (time.time() - self._last_send)
-                if gap > 0:
-                    self._stop.wait(gap)
             try:
-                if self._muted(ev):
-                    self.log.debug("muted category, skipped: %s", ev.category.value)
-                    self.st.queue_ack(qid)
-                    continue
-                self._send_event(ev, qid)
+                self._step()
+            except Exception as e:
+                # e.g. the database is locked or the disk is full: wait and go on sending
+                self._errors.report("dispatcher", e)
+                self._stop.wait(self.error_wait_s)
+
+    def _step(self) -> None:
+        try:
+            self._store_refused()
+        except sqlite3.Error as e:  # what is in the queue already can still go out
+            self._errors.report("queue not writable, event kept in memory", e)
+        item = self.st.queue_pop()
+        if item is None:
+            self._wake.wait(timeout=5)
+            self._wake.clear()
+            return
+        qid, ev, attempts = item
+        ev = self._ahead.pop(qid, ev)
+        try:
+            self._deliver(qid, ev, attempts)
+        except sqlite3.Error:
+            self._ahead[qid] = ev  # the row is unchanged: remember what has been sent already
+            raise
+
+    def _deliver(self, qid: int, ev: Event, attempts: int) -> None:
+        # rate limiting (except emergencies)
+        if ev.priority > PRIO_EMERGENCY:
+            gap = self.min_interval - (time.time() - self._last_send)
+            if gap > 0:
+                self._stop.wait(gap)
+        try:
+            if self._muted(ev):
+                self.log.debug("muted category, skipped: %s", ev.category.value)
                 self.st.queue_ack(qid)
-                self.st.mark_sent(ev.db_id)
+                return
+            if not ev.extra.get("_sent"):
+                self._send_event(ev, qid)
+                ev.extra["_sent"] = True
                 self._last_send = time.time()
                 self.sent_count += 1
                 if not self.online:
                     self.online = True
                     self.log.info("telegram connection restored")
-            except TelegramError as e:
-                delay = e.retry_after or min(10 * (attempts + 1), 300)
-                if e.transient:
-                    if self.online:
-                        self.online = False
-                        self.log.warning("telegram offline, keeping the queue: %s", e)
-                    self.st.queue_fail(qid, str(e), max(delay, 15))
-                    self._stop.wait(min(delay, 30))
-                else:
-                    self.log.error("telegram permanent error (event skipped): %s", e)
-                    self.st.queue_fail(qid, str(e), delay)
-                    if attempts >= 5:
-                        self.st.queue_ack(qid)
-            except Exception as e:
-                self.log.exception("unexpected send error: %s", e)
-                self.st.queue_fail(qid, str(e), 30)
+            self.st.mark_sent(ev.db_id)
+            self.st.queue_ack(qid)
+        except TelegramError as e:
+            delay = e.retry_after or min(10 * (attempts + 1), 300)
+            if e.transient:
+                if self.online:
+                    self.online = False
+                    self.log.warning("telegram offline, keeping the queue: %s", e)
+                self.st.queue_fail(qid, str(e), max(delay, 15))
+                self._stop.wait(min(delay, 30))
+            else:
+                self.log.error("telegram permanent error (event skipped): %s", e)
+                self.st.queue_fail(qid, str(e), delay)
+                if attempts >= 5:
+                    self.st.queue_ack(qid)
+        except sqlite3.Error:
+            raise  # not a sending problem, see _loop
+        except Exception as e:
+            self.log.exception("unexpected send error: %s", e)
+            self.st.queue_fail(qid, str(e), 30)
 
     # ----------------------------------------------------------- sending
     def _silent(self, ev: Event) -> bool:

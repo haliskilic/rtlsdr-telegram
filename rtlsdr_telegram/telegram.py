@@ -96,7 +96,8 @@ class TelegramClient:
                             f[1].seek(0)
                         except (AttributeError, OSError):
                             pass
-                time.sleep(wait)
+                if i + 1 < attempts:
+                    time.sleep(wait)
         raise last or TelegramError("unknown")
 
     # --------------------------------------------------------------- helpers
@@ -135,7 +136,8 @@ class TelegramClient:
 
     def send_message(self, chat_id, text: str, *, thread_id: int | None = None,
                      reply_to: int | None = None, silent: bool = False,
-                     parse_mode: str = "HTML", disable_preview: bool = True) -> list[int]:
+                     parse_mode: str = "HTML", disable_preview: bool = True,
+                     attempts: int = 4, timeout: float | None = None) -> list[int]:
         ids = []
         chunks = self._split(text)
         for i, chunk in enumerate(chunks):
@@ -150,13 +152,13 @@ class TelegramClient:
                 data["reply_to_message_id"] = reply_to
                 data["allow_sending_without_reply"] = True
             try:
-                res = self._call_retry("sendMessage", data=data)
+                res = self._call_retry("sendMessage", data=data, attempts=attempts, timeout=timeout)
             except TelegramError as e:
                 # fall back to plain text on HTML parse errors
                 if "can't parse" in str(e).lower() or "parse" in str(e).lower():
                     data.pop("parse_mode", None)
                     data["text"] = self._strip_tags(chunk)
-                    res = self._call_retry("sendMessage", data=data)
+                    res = self._call_retry("sendMessage", data=data, attempts=attempts, timeout=timeout)
                 else:
                     raise
             ids.append(res.get("message_id"))

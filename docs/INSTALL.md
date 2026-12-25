@@ -349,11 +349,13 @@ posted on every start and a daily summary at 09:00 (configurable).
 
 ```bash
 cd rtlsdr-telegram && git pull
-sudo cp -r rtlsdr_telegram tools run.py requirements.txt /opt/rtlsdr-telegram/
-sudo /opt/rtlsdr-telegram/venv/bin/pip install -r requirements.txt
-sudo systemctl restart rtlsdr-telegram
+sudo bash tools/deploy.sh                    # or: tools/deploy.sh new-config.yaml
 ```
-Your `config.yaml`, database and recordings are not touched.
+The script saves the database, `config.yaml` and the running code in
+`/opt/rtlsdr-telegram-backup/<date>`, replaces the code and restarts the service. Then it watches
+it for 3 minutes: if the service restarts, logs an error or finishes no target run, the old code and
+the old `config.yaml` come back. Your database and recordings stay in place. If the new version
+needs another Python package, the script stops before it changes anything and prints the `pip` command.
 
 ---
 
@@ -368,6 +370,8 @@ Your `config.yaml`, database and recordings are not touched.
 | `/status` gets "Not authorized" | Add your user id (shown in the reply) to `telegram.admins`, restart. |
 | Only static is recorded on voice bands | Weak antenna. Raise `min_dynamics_db`/`threshold_dbfs`, or mute the category. |
 | High CPU on a Pi | `transcription.model: tiny` or `engine: none`; increase `spectrum.period_s`. |
+| ADS-B works, but AIS, ACARS and voice receive nothing | The crystal of the dongle is off; measure and set `sdr.ppm` (README, "Frequency correction"). |
+| `database not usable` in the log | The disk is full or `data/rtlsdr.db` is damaged. Free some space or restore a backup; the program tries again every minute. |
 | No satellite passes | TLE download failed; check internet. `/passes` shows the schedule once it works. |
 | Disk filling | `paths.retention_months` smaller; the disk guard prunes recordings below 10% free. |
 

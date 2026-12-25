@@ -172,8 +172,9 @@ Images: 3 files
 • Device: Generic-Remote #0e11
 ```
 
-A daily summary (event counts per category, unique aircraft/vessels/sensors, top events,
-recorded audio time, images, new devices, uptime, errors) is posted every morning with a CSV export.
+A daily summary (events per category, unique aircraft and the closest one, satellite passes and
+their results, listening time and events per target, recorded audio, new devices, muted categories,
+notable events, uptime, errors) is posted every morning with a CSV export. Lines without data are left out.
 
 ## Installation
 
@@ -209,6 +210,24 @@ telegram:
 station: {name: "My Station", lat: 41.0082, lon: 28.9784}
 ```
 
+Fewer messages: with `report_mode: none` and `report_nearby_km: 0` under `targets.adsb` and
+`targets.ais`, aircraft and vessels appear only in the daily summary. The alarms for squawk
+7500/7600/7700 and AIS-SART are still sent. `targets.meteor.report_empty_passes` and
+`targets.iss.report_empty_passes` (off) add a message for every pass without a result.
+
+### Frequency correction (ppm)
+
+The crystal of a cheap dongle can be off by 100 ppm: 16 kHz at 162 MHz, enough to lose AIS, ACARS
+and voice while ADS-B still works. `sdr.ppm` corrects this. To measure it, let the dongle warm up
+for some minutes with `ppm: 0` and look at a transmitter whose frequency you know exactly:
+
+`ppm = (true frequency - frequency shown) / true frequency * 1000000`
+
+A signal of 162.0250 MHz that shows up at 162.0145 MHz means `ppm: 65`. Set the value and check
+that the signal is now in the right place. Do not trust `rtl_test -p` alone: it compares the dongle
+with the clock of the computer, and lost USB samples or a virtual machine distort the result.
+readsb has no ppm option (it exits when given one) and does not need the correction.
+
 ## Telegram commands
 
 Both English and Turkish command names work regardless of the message language.
@@ -216,10 +235,10 @@ Only configured admins are served.
 
 | Command | Turkish alias | Description |
 |---------|---------------|-------------|
-| `/status` | `/durum` | active targets, current band, CPU/temperature, uptime, next satellite pass |
+| `/status` | `/durum` | version, active targets, current band, CPU/temperature, uptime, next satellite pass |
 | `/list` | `/liste` | all targets with state and tool availability |
 | `/scan 145.500 [s] [am\|fm]` | `/tara` | listen to a frequency now; recordings + transcript are posted |
-| `/mute <category>` | `/sustur` | mute a category (emergencies always pass) |
+| `/mute <category>` | `/sustur` | mute a category until `/unmute`; emergencies cannot be muted |
 | `/unmute <category>` | `/ac` | unmute |
 | `/priority <target>` | `/oncelik` | move a target to the front of the cycle |
 | `/summary` | `/ozet` | daily summary now |
@@ -302,14 +321,18 @@ Speech needs roughly 14 dB SNR for a usable transcript; at 10 dB expect wrong wo
 Targets have a class (`pass` for TLE-driven satellites, `waiting` for dwell-hungry decoders,
 `opportunistic` for the rest), a `dwell_s`, a `period_s` and a `priority`. Conflicts resolve as
 **emergency > satellite pass > user /priority > normal cycle**; the normal cycle is fair:
-`score = (lateness / period) / priority`, and a target that never ran goes first. `/status`
-shows what is being listened to and what comes next.
+`score = (lateness / period) / priority`, and a target that never ran goes first. A normal slot
+ends in time for the next satellite pass. `/status` shows what is being listened to and what comes next.
+
+A muted category gets no slots, with three exceptions: the emergency target, ADS-B and AIS keep
+listening, because they raise alarms. Their other messages are muted.
 
 ## Retention and disk safety
 
 `paths.retention_days` / `retention_months` / `retention_years` define a circular window:
 older recordings, events, runs and errors are deleted hourly; the device registry lives three
-times longer so "new device" alerts are not repeated. Per-tool logs rotate at 5 MB, the app log
+times longer so "new device" alerts are not repeated. Folders that a tool leaves in `data/tmp` are
+deleted after 24 hours. Per-tool logs rotate at 5 MB, the app log
 at 5 MB × 5, the journal is capped at 200 MB (installer). Below `min_free_disk_pct` the oldest
 recordings are pruned, recording pauses and a warning is posted once a day. SQLite is vacuumed
 monthly.

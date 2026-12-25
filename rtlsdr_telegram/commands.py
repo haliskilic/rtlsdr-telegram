@@ -6,7 +6,7 @@ regardless of the selected UI language:
 
   /status   /durum       active targets, current band, CPU/temperature, uptime
   /scan     /tara        listen to a frequency temporarily (MHz) [+ seconds] [am|fm]
-  /mute     /sustur      mute a category temporarily
+  /mute     /sustur      mute a category until /unmute (never emergencies)
   /unmute   /ac          unmute a category
   /priority /oncelik     move a target to the front of the scan cycle
   /summary  /ozet        generate the daily summary now
@@ -23,8 +23,10 @@ import time
 from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 
+from . import __version__
 from .events import Category
 from .i18n import t
+from .storage import ErrorThrottle
 from .telegram import TelegramError
 
 
@@ -43,7 +45,8 @@ def _fmt_uptime(seconds: float) -> str:
 
 
 def _category_list() -> str:
-    return ", ".join(c.label for c in Category if c != Category.SISTEM)
+    """Categories that can be muted."""
+    return ", ".join(c.label for c in Category if c not in (Category.SISTEM, Category.ACIL))
 
 
 class CommandHandler:
@@ -71,6 +74,7 @@ class CommandHandler:
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self._offset = self.st.kv_get("tg_update_offset", 0)
+        self._errors = ErrorThrottle(logger)
         self.handlers = {
             "durum": self.cmd_status, "status": self.cmd_status,
             "tara": self.cmd_scan, "scan": self.cmd_scan,
@@ -114,7 +118,10 @@ class CommandHandler:
                 except Exception as e:
                     self.log.exception("command handling error: %s", e)
             if updates:
-                self.st.kv_set("tg_update_offset", self._offset)
+                try:
+                    self.st.kv_set("tg_update_offset", self._offset)
+                except Exception as e:  # the offset in memory is enough until the next restart
+                    self._errors.report("command offset not stored", e)
 
     # ------------------------------------------------------- auth / dispatch
     def _handle_membership(self, upd: dict) -> None:
@@ -197,7 +204,7 @@ class CommandHandler:
         s = self.sched.status_dict()
         sysinfo = self._system_info()
         active = [x for x in self.sched.targets if x.enabled]
-        lines = [t("cmd.status_title"), ""]
+        lines = [f"{t('cmd.status_title')} · v{__version__}", ""]
         if s["device_present"]:
             dev = self.sched.sdr.info
             lines.append(t("cmd.dongle_ok", d=(dev.detail if dev else "ok")))
@@ -262,7 +269,9 @@ class CommandHandler:
             return
         raw = " ".join(args)
         cat = Category.parse(raw)
-        if cat and self.sched.mute(cat.value):
+        if cat == Category.ACIL:
+            self._reply(reply, t("cmd.mute_emergency"))
+        elif cat and self.sched.mute(cat.value):
             self._reply(reply, t("cmd.muted_ok", c=cat.label, raw=raw))
         else:
             self._reply(reply, t("cmd.unknown_cat", c=raw))

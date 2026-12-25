@@ -14,6 +14,9 @@ from ..events import Event, Category, Attachment, PRIO_NORMAL, esc
 from ..i18n import t
 from ..proc import ManagedProcess, looks_like_device_error
 
+#: acarsdec ends with exit code 0 after this message when the dongle hangs
+NO_DATA_MARKER = "no data from the sdr"
+
 
 @dataclass
 class TargetContext:
@@ -175,7 +178,10 @@ class TargetBase:
     def run_tool_lines(self, cmd: list[str], stop_event: threading.Event, duration_s: float,
                        on_line, *, name: str = "", log_name: str | None = None,
                        on_stderr=None) -> int:
-        """Start the tool and forward output lines to `on_line` until the deadline or a stop."""
+        """Start the tool and forward output lines to `on_line` until the deadline or a stop.
+
+        A tool that ends by itself with an error, or that gets no data from the dongle, is
+        recorded in the error table: otherwise it looks like a band on which nothing happens."""
         log_path = None
         if log_name:
             log_path = self.cfg.log_dir / f"{log_name}.log"
@@ -191,6 +197,7 @@ class TargetBase:
             except Exception:
                 pass
             started = time.time()
+            exited = False      # by itself, not stopped by us
             try:
                 proc.start()
             except Exception as e:
@@ -199,8 +206,13 @@ class TargetBase:
             try:
                 while time.time() < deadline and not stop_event.is_set():
                     if not proc.running:
+                        exited = True
                         break
                     time.sleep(0.3)
+                ran_s = time.time() - started
+                if exited:
+                    for pump in proc._threads:      # its last lines may still be on their way
+                        pump.join(1.0)
             finally:
                 proc.stop()
                 try:
@@ -208,15 +220,21 @@ class TargetBase:
                 except Exception:
                     pass
             rc = proc.returncode or 0
-            early_exit = (time.time() - started) < 4.0 and not stop_event.is_set() and time.time() < deadline
-            if early_exit and looks_like_device_error(proc.stderr_tail):
+            busy = looks_like_device_error(proc.stderr_tail)
+            if exited and busy and ran_s < 4.0 and attempts < 2:
                 # the dongle may not be released yet — wait briefly and retry once
                 self.log.debug("%s: dongle looks busy, retrying", name or self.KEY)
                 time.sleep(1.5)
                 continue
-            if early_exit and rc not in (0, None):
+            if any(NO_DATA_MARKER in line.lower() for line in proc.stderr_tail):
+                self.log_error(f"{name or self.KEY}: no data from the SDR ({ran_s:.0f} s)")
+                try:
+                    self.sdr.note_capture(False)    # counts once per run; it decides about a USB reset
+                except Exception:
+                    pass
+            elif exited and (rc != 0 or busy):
                 tail = " | ".join(list(proc.stderr_tail)[-3:])
-                self.log_error(f"{name or self.KEY} exited early (rc={rc}): {tail[:300]}")
+                self.log_error(f"{name or self.KEY} exited after {ran_s:.0f} s (rc={rc}): {tail[:300]}")
             break
         return rc
 

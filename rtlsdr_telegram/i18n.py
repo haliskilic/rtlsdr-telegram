@@ -171,7 +171,9 @@ EN: dict[str, str] = {
     "sys.stopping": "RTL-SDR monitoring system stopping", "evt.heartbeat": "Heartbeat",
     "sys.dongle_dead": "Receiver is not delivering data",
     "sys.dongle_dead_body": "The RTL-SDR is plugged in but sends no samples; automatic USB resets did not help. Please unplug it and plug it back in.",
-    "sys.dongle_back": "Receiver works again", "sys.dongle_back_body": "The RTL-SDR delivers data again.",
+    "sys.dongle_gone": "Receiver not found",
+    "sys.dongle_gone_body": "No RTL-SDR has been found for more than 5 minutes, so nothing is being received. Please check the USB connection.",
+    "sys.dongle_back": "Receiver works again", "sys.dongle_back_body": "The RTL-SDR can be used again; listening continues.",
     "sys.heartbeat_body": "Dongle: {d} · Now: {cur} · {n} events in the last hour · Queue {q}",
     "evt.disk_warning": "Disk Space Warning",
     "sys.disk_warning_summary": "Only {pct}% disk free — {n} oldest recordings pruned",
@@ -179,13 +181,15 @@ EN: dict[str, str] = {
     "evt.test": "Test Message", "sys.test_body": "Connection works.",
     # ---- daily summary ----
     "evt.summary": "Daily Summary", "sum.title": "Daily Summary", "sum.period": "Covered period: last {h} hours",
-    "sum.total": "Total events", "sum.by_cat": "By category", "sum.top_types": "Most active event types",
-    "sum.unique": "Unique detections", "sum.u.aircraft": "aircraft", "sum.u.vessels": "vessels",
-    "sum.u.ism": "ISM devices", "sum.u.aprs": "APRS stations", "sum.u.cells": "GSM cells",
-    "sum.new_period": "New this period", "sum.new_devices": "{n} new ISM devices", "sum.new_cells": "{n} new GSM cells",
-    "sum.new_anom": "{n} new spectrum anomalies", "sum.audio": "Total audio recorded", "sum.images": "Satellite/images",
+    "sum.total": "Total events", "sum.aircraft": "Aircraft", "sum.closest": "closest {d} km",
+    "sum.passes": "Satellite passes", "sum.pass_empty": "{n} without result", "sum.pass_best": "best signal {db} dB",
+    "sum.u.vessels": "vessels", "sum.u.ism": "ISM devices", "sum.u.aprs": "APRS stations", "sum.u.cells": "GSM cells",
+    "sum.new_devices": "{n} new ISM devices", "sum.new_cells": "{n} new GSM cells",
+    "sum.new_anom": "{n} new spectrum anomalies", "sum.audio": "Audio recorded", "sum.images": "Images",
+    "sum.rejected": "{n} recordings without speech dropped", "sum.listening": "Listening time (events)",
+    "sum.messages": "{n} messages", "sum.muted": "Muted",
     "sum.top_events": "Top {n} notable events", "sum.uptime": "Uptime", "sum.errors": "Errors",
-    "sum.summary_line": "{n} events, {audio} audio, {img} images", "sum.csv_caption": "Event export (CSV)",
+    "sum.csv_caption": "Event export (CSV)",
     "sum.generating": "📅 Generating the daily summary…", "sum.failed": "Summary failed: {e}",
     # ---- commands ----
     "cmd.unauthorized": "⛔ Not authorized. (your user id: <code>{uid}</code>)",
@@ -202,7 +206,8 @@ EN: dict[str, str] = {
     "cmd.scan_blacklist": "⚠️ {f} MHz is blacklisted (FM/TV). Trying anyway…",
     "cmd.scan_ack": "🎧 Listening on {f} MHz ({m}) for ~{s} s; any activity will be posted here.",
     "cmd.mute_usage": "Usage: <code>/mute Aviation</code>\nCategories: {cats}",
-    "cmd.muted_ok": "🔇 Category '{c}' muted. Unmute: <code>/unmute {raw}</code>",
+    "cmd.muted_ok": "🔇 Category '{c}' muted until <code>/unmute {raw}</code>. Emergency alarms still come through.",
+    "cmd.mute_emergency": "🚨 Emergencies cannot be muted.",
     "cmd.unknown_cat": "Unknown category: {c}", "cmd.unmute_usage": "Usage: <code>/unmute Aviation</code>",
     "cmd.unmuted_ok": "🔊 Category '{c}' is active again.",
     "cmd.prio_usage": "Usage: <code>/priority adsb</code>\nTargets: {keys}",
@@ -219,7 +224,7 @@ EN: dict[str, str] = {
         "/status (/durum) — system status, current band, CPU/temperature, uptime\n"
         "/list (/liste) — all targets and their state\n"
         "/scan <code>145.5 [s] [am|fm]</code> (/tara) — listen to a frequency temporarily\n"
-        "/mute <code>&lt;category&gt;</code> (/sustur) — mute a category\n"
+        "/mute <code>&lt;category&gt;</code> (/sustur) — mute a category until /unmute\n"
         "/unmute <code>&lt;category&gt;</code> (/ac) — unmute a category\n"
         "/priority <code>&lt;target&gt;</code> (/oncelik) — move a target to the front\n"
         "/summary (/ozet) — generate the daily summary now\n"
@@ -369,20 +374,24 @@ TR: dict[str, str] = {
     "sys.stopping": "RTL-SDR İzleme sistemi durduruluyor", "evt.heartbeat": "Kalp Atışı",
     "sys.dongle_dead": "Alıcı veri vermiyor",
     "sys.dongle_dead_body": "RTL-SDR takılı ama veri göndermiyor; otomatik USB sıfırlaması işe yaramadı. Lütfen çıkarıp yeniden takın.",
-    "sys.dongle_back": "Alıcı yeniden çalışıyor", "sys.dongle_back_body": "RTL-SDR yeniden veri veriyor.",
+    "sys.dongle_gone": "Alıcı bulunamıyor",
+    "sys.dongle_gone_body": "5 dakikadan uzun süredir RTL-SDR bulunamıyor; hiçbir şey dinlenmiyor. Lütfen USB bağlantısını kontrol edin.",
+    "sys.dongle_back": "Alıcı yeniden çalışıyor", "sys.dongle_back_body": "RTL-SDR yeniden kullanılabiliyor; dinleme sürüyor.",
     "sys.heartbeat_body": "Dongle: {d} · Şu an: {cur} · Son 1 saatte {n} olay · Kuyruk {q}",
     "evt.disk_warning": "Disk Alanı Uyarısı",
     "sys.disk_warning_summary": "Diskte yalnız %{pct} boş — en eski {n} kayıt silindi",
     "sys.disk_warning_body": "Boş disk alanı %{min} altına düştü. En eski kayıt dosyaları otomatik silindi; alan açılana kadar yeni kayıt alınmıyor. paths.retention_days değerini düşürmeyi düşünün.",
     "evt.test": "Test Mesajı", "sys.test_body": "Bağlantı çalışıyor.",
     "evt.summary": "Günlük Özet", "sum.title": "Günlük Özet", "sum.period": "Kapsanan süre: son {h} saat",
-    "sum.total": "Toplam olay", "sum.by_cat": "Kategori bazında", "sum.top_types": "En aktif olay türleri",
-    "sum.unique": "Benzersiz tespitler", "sum.u.aircraft": "uçak", "sum.u.vessels": "gemi",
-    "sum.u.ism": "ISM cihaz", "sum.u.aprs": "APRS ist.", "sum.u.cells": "GSM hücre",
-    "sum.new_period": "Yeni bu dönem", "sum.new_devices": "{n} yeni ISM cihaz", "sum.new_cells": "{n} yeni GSM hücre",
-    "sum.new_anom": "{n} yeni spektrum anomali", "sum.audio": "Toplam ses kaydı", "sum.images": "Uydu/görüntü",
+    "sum.total": "Toplam olay", "sum.aircraft": "Uçak", "sum.closest": "en yakını {d} km",
+    "sum.passes": "Uydu geçişi", "sum.pass_empty": "{n} sonuçsuz", "sum.pass_best": "en iyi sinyal {db} dB",
+    "sum.u.vessels": "gemi", "sum.u.ism": "ISM cihaz", "sum.u.aprs": "APRS ist.", "sum.u.cells": "GSM hücre",
+    "sum.new_devices": "{n} yeni ISM cihaz", "sum.new_cells": "{n} yeni GSM hücre",
+    "sum.new_anom": "{n} yeni spektrum anomali", "sum.audio": "Ses kaydı", "sum.images": "Görüntü",
+    "sum.rejected": "konuşma içermeyen {n} kayıt elendi", "sum.listening": "Dinleme süresi (olay)",
+    "sum.messages": "{n} ileti", "sum.muted": "Susturulan",
     "sum.top_events": "En dikkat çeken {n} olay", "sum.uptime": "Çalışma süresi", "sum.errors": "Hata",
-    "sum.summary_line": "{n} olay, {audio} ses, {img} görüntü", "sum.csv_caption": "Olay dökümü (CSV)",
+    "sum.csv_caption": "Olay dökümü (CSV)",
     "sum.generating": "📅 Günlük özet üretiliyor…", "sum.failed": "Özet üretilemedi: {e}",
     "cmd.unauthorized": "⛔ Yetkiniz yok. (kullanıcı kimliğiniz: <code>{uid}</code>)",
     "cmd.unauthorized_hint": "\nconfig.yaml → telegram.admins listesine bu kimliği ekleyip servisi yeniden başlatın.",
@@ -398,7 +407,8 @@ TR: dict[str, str] = {
     "cmd.scan_blacklist": "⚠️ {f} MHz kara listede (FM/TV). Yine de deneniyor…",
     "cmd.scan_ack": "🎧 {f} MHz ({m}) ~{s} sn dinlenecek; etkinlik olursa kaydı buraya göndereceğim.",
     "cmd.mute_usage": "Kullanım: <code>/sustur Havacılık</code>\nKategoriler: {cats}",
-    "cmd.muted_ok": "🔇 '{c}' kategorisi susturuldu. Geri açmak: <code>/ac {raw}</code>",
+    "cmd.muted_ok": "🔇 '{c}' kategorisi <code>/ac {raw}</code> yazılana kadar susturuldu. Acil uyarılar yine gelir.",
+    "cmd.mute_emergency": "🚨 Acil durumlar susturulamaz.",
     "cmd.unknown_cat": "Bilinmeyen kategori: {c}", "cmd.unmute_usage": "Kullanım: <code>/ac Havacılık</code>",
     "cmd.unmuted_ok": "🔊 '{c}' kategorisi tekrar aktif.",
     "cmd.prio_usage": "Kullanım: <code>/oncelik adsb</code>\nHedefler: {keys}",
@@ -415,7 +425,7 @@ TR: dict[str, str] = {
         "/durum (/status) — sistem durumu, dinlenen bant, CPU/sıcaklık, uptime\n"
         "/liste (/list) — tüm hedefler ve durumları\n"
         "/tara <code>145.5 [sn] [am|fm]</code> (/scan) — frekansı geçici dinle\n"
-        "/sustur <code>&lt;kategori&gt;</code> (/mute) — kategoriyi sustur\n"
+        "/sustur <code>&lt;kategori&gt;</code> (/mute) — kategoriyi /ac yazılana kadar sustur\n"
         "/ac <code>&lt;kategori&gt;</code> (/unmute) — kategoriyi geri aç\n"
         "/oncelik <code>&lt;hedef&gt;</code> (/priority) — hedefi öne al\n"
         "/ozet (/summary) — günlük özeti hemen üret\n"

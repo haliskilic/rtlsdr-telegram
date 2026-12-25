@@ -169,8 +169,9 @@ Bu slotta 11 farklı cihaz duyuldu.
 • Cihaz: Generic-Remote #0e11
 ```
 
-Her sabah günlük özet (kategori başına olay sayıları, benzersiz uçak/gemi/sensör, öne çıkan
-olaylar, toplam kayıt süresi, görüntü sayısı, yeni cihazlar, çalışma süresi, hatalar) CSV ile gelir.
+Her sabah günlük özet (kategori başına olaylar, tekil uçak sayısı ve en yakın geçiş, uydu geçişleri
+ve sonuçları, hedef başına dinleme süresi ve olay sayısı, ses kayıtları, yeni cihazlar, susturulmuş
+kategoriler, öne çıkan olaylar, çalışma süresi, hatalar) CSV ile gelir. Verisi olmayan satır yazılmaz.
 
 ## Kurulum
 
@@ -206,6 +207,24 @@ telegram:
 station: {name: "İstasyonum", lat: 41.0082, lon: 28.9784}
 ```
 
+Daha az mesaj: `targets.adsb` ve `targets.ais` altında `report_mode: none` ve `report_nearby_km: 0`
+ile uçaklar ve gemiler yalnız günlük özette görünür. Squawk 7500/7600/7700 ve AIS-SART alarmları yine
+gönderilir. `targets.meteor.report_empty_passes` ve `targets.iss.report_empty_passes` (kapalı)
+sonuçsuz kalan her geçiş için de mesaj gönderir.
+
+### Frekans düzeltmesi (ppm)
+
+Ucuz bir dongle'ın kristali 100 ppm sapabilir: 162 MHz'te 16 kHz eder; ADS-B çalışırken AIS, ACARS ve
+ses alımını yok etmeye yeter. `sdr.ppm` bunu düzeltir. Ölçmek için dongle'ı `ppm: 0` ile birkaç dakika
+ısıtın ve frekansını kesin bildiğiniz bir vericiye bakın:
+
+`ppm = (gerçek frekans - görünen frekans) / gerçek frekans * 1000000`
+
+162,0250 MHz'lik bir sinyal 162,0145 MHz'te görünüyorsa `ppm: 65` yazın, sonra sinyalin yerine
+oturduğunu kontrol edin. `rtl_test -p` sonucuna tek başına güvenmeyin: dongle'ı bilgisayarın saatiyle
+karşılaştırır; kaybolan USB örnekleri ve sanal makineler sonucu bozar. readsb'nin ppm seçeneği yoktur
+(verilirse hemen kapanır) ve düzeltmeye ihtiyacı da yoktur.
+
 ## Telegram komutları
 
 Mesaj dilinden bağımsız olarak hem Türkçe hem İngilizce komut adları çalışır.
@@ -213,10 +232,10 @@ Yalnızca yapılandırılmış yöneticilere yanıt verilir.
 
 | Komut | İngilizce | Açıklama |
 |-------|-----------|----------|
-| `/durum` | `/status` | aktif hedefler, dinlenen bant, CPU/sıcaklık, uptime, sıradaki uydu geçişi |
+| `/durum` | `/status` | sürüm, aktif hedefler, dinlenen bant, CPU/sıcaklık, uptime, sıradaki uydu geçişi |
 | `/liste` | `/list` | tüm hedefler, durumları ve araç varlığı |
 | `/tara 145.500 [sn] [am\|fm]` | `/scan` | frekansı hemen dinle; kayıt + transkript gönderilir |
-| `/sustur <kategori>` | `/mute` | kategoriyi sustur (acil her zaman geçer) |
+| `/sustur <kategori>` | `/mute` | kategoriyi `/ac` komutuna kadar sustur; acil susturulamaz |
 | `/ac <kategori>` | `/unmute` | susturmayı kaldır |
 | `/oncelik <hedef>` | `/priority` | hedefi döngünün önüne al |
 | `/ozet` | `/summary` | günlük özeti şimdi üret |
@@ -294,14 +313,18 @@ Kullanılabilir bir metin için kabaca 14 dB SNR gerekir; 10 dB'de kelime hatala
 Hedeflerin sınıfı (`pass`: TLE'ye bağlı uydular, `waiting`: uzun dinleme isteyen çözücüler,
 `opportunistic`: diğerleri), `dwell_s`, `period_s` ve `priority` değerleri vardır. Çakışmada
 **acil > uydu geçişi > kullanıcı /oncelik > normal döngü**; normal döngü adildir:
-`skor = (gecikme / periyot) / öncelik`, hiç çalışmamış hedef önce gelir. `/durum` neyin dinlendiğini
-ve sıradakini gösterir.
+`skor = (gecikme / periyot) / öncelik`, hiç çalışmamış hedef önce gelir. Normal bir tur, sıradaki uydu
+geçişine yetişecek biçimde biter. `/durum` neyin dinlendiğini ve sıradakini gösterir.
+
+Susturulmuş kategorinin hedefleri dinlenmez; üç istisna vardır: acil hedefi, ADS-B ve AIS alarm
+üretebildiği için dinlenmeye devam eder, yalnız öteki mesajları susar.
 
 ## Saklama ve disk güvenliği
 
 `paths.retention_days` / `retention_months` / `retention_years` döngüsel bir pencere tanımlar:
 daha eski kayıtlar, olaylar, çalışmalar ve hatalar saatte bir silinir; cihaz defteri üç kat uzun
-yaşar ki "yeni cihaz" uyarıları tekrarlanmasın. Araç logları 5 MB'ta, uygulama logu 5 MB × 5,
+yaşar ki "yeni cihaz" uyarıları tekrarlanmasın. Araçların `data/tmp` içinde bıraktığı klasörler
+24 saat sonra silinir. Araç logları 5 MB'ta, uygulama logu 5 MB × 5,
 journal 200 MB ile sınırlıdır. Boş disk `min_free_disk_pct` altına inince en eski kayıtlar budanır,
 kayıt duraklar ve günde bir uyarı gönderilir. SQLite aylık VACUUM edilir.
 
