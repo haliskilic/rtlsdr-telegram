@@ -453,3 +453,16 @@ def test_aircraft_iss_and_sonde_text_cannot_add_markup(make, tools, tmp_path):
     assert (len(sent), len(packets), len(launches)) == (3, 1, 1)
     for ev in sent + packets + launches:
         assert "&lt;a href" in ev.body and "<a " not in ev.body, ev.body
+
+
+def test_acars_can_be_left_to_the_daily_summary(make):
+    tgt, sent = make("acars", report_mode="none")
+    tgt._on_acars_line(json.dumps({"tail": "TC-ABC", "flight": "XX1", "text": "HELLO"}))
+    tgt._on_vdl2_line(json.dumps({"vdl2": {"avlc": {"src": {"addr": "ABC123"}}}}))
+    tgt._flush_overflow("ACARS")
+    assert not sent
+    assert tgt.st.tallied == [("acars_messages", 1, "", "sum")] * 2
+
+    tgt, sent = make("acars")
+    tgt._on_acars_line(json.dumps({"tail": "TC-ABC", "text": "HELLO"}))
+    assert len(sent) == 1

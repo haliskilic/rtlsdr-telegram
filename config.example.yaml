@@ -132,6 +132,7 @@ targets:
     enabled: true
     dwell_s: 60
     period_s: 600
+    report_mode: each               # each | none (only counted for the daily summary)
     acars: {enabled: true, freqs_mhz: [131.525, 131.725, 131.825]}
     vdl2:  {enabled: true, freqs_mhz: [136.725, 136.775, 136.875, 136.975]}
     max_events_per_slot: 15

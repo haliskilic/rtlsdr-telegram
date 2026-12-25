@@ -179,6 +179,8 @@ class SummaryReporter:
             notes = [str(events)] if events else []
             if target == "ais" and "ais_messages" in tallies:   # AIS can be received without any event
                 notes.append(t("sum.messages", n=f"{tallies['ais_messages'][0]:.0f}"))
+            if target == "acars" and "acars_messages" in tallies:
+                notes = [t("sum.messages", n=f"{tallies['acars_messages'][0]:.0f}")]
             spent = f"{secs / 3600:.1f} {t('unit.h')}" if secs >= 3600 else f"{secs / 60:.0f} {t('unit.min')}"
             parts.append(f"{esc(target)} {spent}" + (f" ({', '.join(notes)})" if notes else ""))
         if parts:

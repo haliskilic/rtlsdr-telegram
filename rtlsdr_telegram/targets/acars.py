@@ -14,6 +14,7 @@ import time
 from ..events import Category, esc
 from ..i18n import t
 from .base import TargetBase
+from .tally import tally
 
 
 class ACARSTarget(TargetBase):
@@ -25,6 +26,7 @@ class ACARSTarget(TargetBase):
         "enabled": True, "priority": 4, "dwell_s": 60, "period_s": 600,
         "acars": {"enabled": True, "freqs_mhz": [131.525, 131.725, 131.825], "gain": "auto"},
         "vdl2": {"enabled": True, "freqs_mhz": [136.725, 136.775, 136.875, 136.975], "gain": "auto"},
+        "report_mode": "each",       # each | none (only counted for the daily summary)
         "report_all": True,
         "include_uplinks": True,     # False: aircraft (downlink) messages only (-A)
         "station_id": "RTLTG",
@@ -165,6 +167,9 @@ class ACARSTarget(TargetBase):
     _overflow: list = []
 
     def _emit_capped(self, ev, line: str):
+        tally(self.st, "acars_messages", 1, keep="sum")
+        if self.conf.get("report_mode", "each") == "none":
+            return
         cap = int(self.conf.get("max_events_per_slot", 15))
         if self._slot_count < cap:
             self._slot_count += 1
