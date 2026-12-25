@@ -166,7 +166,10 @@ class Dispatcher:
             raise  # not a sending problem, see _loop
         except Exception as e:
             self.log.exception("unexpected send error: %s", e)
-            self.st.queue_fail(qid, str(e), 30)
+            if attempts >= 20:
+                self.st.queue_ack(qid)
+            else:
+                self.st.queue_fail(qid, str(e), 30)
 
     # ----------------------------------------------------------- sending
     def _silent(self, ev: Event) -> bool:

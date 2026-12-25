@@ -93,10 +93,11 @@ for ((t = 0; t < WATCH_S; t += 5)); do
     error="$(journalctl -q -o cat -u "$SERVICE" --since "@$started" | grep -m 1 -E ' (ERROR|CRITICAL) |^Traceback' || true)"
     [ -z "$error" ] || fail "Error in the log: $error"
 done
+# A satellite pass ('uydu') lasts longer than the watch: the one that has begun counts, too
 runs="$("$PY" - "$DB" "$started" <<'EOF'
 import pathlib, sqlite3, sys
 db = sqlite3.connect(f"{pathlib.Path(sys.argv[1]).as_uri()}?mode=ro", uri=True, timeout=30)
-print(db.execute("SELECT COUNT(*) FROM target_runs WHERE started >= ? AND ended IS NOT NULL",
+print(db.execute("SELECT COUNT(*) FROM target_runs WHERE started >= ? AND (ended IS NOT NULL OR reason = 'uydu')",
                  (float(sys.argv[2]),)).fetchone()[0])
 EOF
 )"

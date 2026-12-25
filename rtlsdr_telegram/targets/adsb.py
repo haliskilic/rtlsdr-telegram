@@ -147,12 +147,12 @@ class ADSBTarget(TargetBase):
                 if not rec["ground"] and (best is None or rec["dist"] < best["dist"]):
                     rec["closest"] = {k: rec[k] for k in ("dist", "brg", "lat", "lon", "alt", "gs", "track", "rssi")}
                     rec["closest"]["ts"] = time.time() - float(ac.get("seen_pos") or 0)
+            # emergency squawk: always and immediately, before a database write can fail
+            if squawk in SQUAWK_EMERGENCY:
+                self._maybe_emergency(hexid, rec, squawk)
             if first_in_slot:
                 is_new, _, _ = self.registry_touch("aircraft", hexid, {"flight": flight or None})
                 rec["new"] = is_new
-            # emergency squawk: always and immediately
-            if squawk in SQUAWK_EMERGENCY:
-                self._maybe_emergency(hexid, rec, squawk)
             # nearby/low aircraft: one individual message per slot, when it is moving away again
             if rec["nearby"]:
                 if rec["dist"] > self._at_closest(rec)["dist"] + 0.5:
@@ -192,7 +192,6 @@ class ADSBTarget(TargetBase):
         if prev and time.time() - prev["last_seen"] < cooldown:
             self.registry_touch("adsb_emerg", key)
             return
-        self.registry_touch("adsb_emerg", key, {"flight": rec.get("flight")})
         label = t(SQUAWK_EMERGENCY[squawk])
         body = [f"<b>Squawk {squawk}</b> — {label}", f"ICAO: <code>{esc(hexid.upper())}</code>",
                 f"{t('adsb.callsign')}: {esc(rec.get('flight') or '—')}"]
@@ -207,6 +206,7 @@ class ADSBTarget(TargetBase):
             priority=PRIO_EMERGENCY, dedup_key=f"adsb-emerg-{key}")
         ev.category = Category.ACIL
         self.emit(ev)
+        self.registry_touch("adsb_emerg", key, {"flight": rec.get("flight")})   # after the alarm: it may fail
 
     @staticmethod
     def _sig(rec):

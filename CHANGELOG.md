@@ -13,6 +13,9 @@ Reliability
 - A dongle that is missing for more than 5 minutes is reported once, and so is its return.
 - A restart no longer loses recordings that wait for their transcript; they are sent without
   text. The closing message comes last and cannot hold up the shutdown.
+- Emergency alarms are sent before the database is written, and messages that wait for the
+  network are kept for `retention_days`; until now they were dropped after 20 attempts.
+- With a full disk the oldest recordings are still pruned, so the program can recover by itself.
 - Folders older than 24 hours in `data/tmp` are deleted. There can be thousands of them at first.
 
 Listening and messages

@@ -262,8 +262,12 @@ class Application:
     def _cleanup(self, retention_days: int):
         try:
             import os
-            n, paths = self.storage.cleanup(retention_days,
-                                            int(self.cfg.get("paths.registry_retention_multiplier", 3)))
+            try:
+                paths = self.storage.cleanup(retention_days,
+                                             int(self.cfg.get("paths.registry_retention_multiplier", 3)))[1]
+            except sqlite3.Error as e:  # a full disk also stops deletions: the files below have to make room
+                self._errors.report("database cleanup", e)
+                paths = []
             removed = 0
             for p in paths:
                 try:

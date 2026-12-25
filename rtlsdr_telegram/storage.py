@@ -282,9 +282,8 @@ class Storage:
             row = self._conn.execute("SELECT first_seen, count, data FROM registry WHERE kind=? AND key=?",
                                      (kind, key)).fetchone()
             if row is None:
-                self._conn.execute("INSERT INTO registry (kind,key,first_seen,last_seen,count,data) VALUES (?,?,?,?,1,?)",
-                                   (kind, key, now, now, json.dumps(data or {}, ensure_ascii=False, default=str)))
-                self._conn.commit()
+                self._exec("INSERT INTO registry (kind,key,first_seen,last_seen,count,data) VALUES (?,?,?,?,1,?)",
+                           (kind, key, now, now, json.dumps(data or {}, ensure_ascii=False, default=str)))
                 return True, now, 1
             merged = {}
             try:
@@ -293,9 +292,8 @@ class Storage:
                 merged = {}
             if data:
                 merged.update({k: v for k, v in data.items() if v is not None})
-            self._conn.execute("UPDATE registry SET last_seen=?, count=count+1, data=? WHERE kind=? AND key=?",
-                               (now, json.dumps(merged, ensure_ascii=False, default=str), kind, key))
-            self._conn.commit()
+            self._exec("UPDATE registry SET last_seen=?, count=count+1, data=? WHERE kind=? AND key=?",
+                       (now, json.dumps(merged, ensure_ascii=False, default=str), kind, key))
             return False, float(row["first_seen"]), int(row["count"]) + 1
 
     def registry_get(self, kind: str, key: str) -> dict | None:
@@ -425,7 +423,8 @@ class Storage:
         self._exec("DELETE FROM target_runs WHERE started<?", (cutoff,))
         self._exec("DELETE FROM errors WHERE ts<?", (cutoff,))
         self._exec("DELETE FROM tallies WHERE hour<?", (int(cutoff // 3600),))
-        self._exec("DELETE FROM queue WHERE attempts>=20")
+        # 20 attempts are over after half an hour without internet: only age makes a message worthless
+        self._exec("DELETE FROM queue WHERE attempts>=20 AND ts<?", (cutoff,))
         reg_cutoff = time.time() - retention_days * max(1, registry_multiplier) * 86400
         self._exec("DELETE FROM registry WHERE last_seen<? AND kind IN "
                    "('aircraft','ship','ism_device','aprs_station','acars_ac','vdl2_ac',"

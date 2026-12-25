@@ -579,6 +579,49 @@ def test_summary_content(store, tmp_path):
     assert "Errors" not in body and "Images" not in body and "vessels" not in body and "Audio" not in body
 
 
+# ----------------------------------------------------------- release review
+def test_full_disk_does_not_stop_the_disk_guard(app, store):
+    calls = []
+    app._disk_guard = lambda: calls.append("guard")
+    store.full = True
+    app._cleanup(14)
+    assert calls == ["guard"]
+
+
+def test_queue_survives_a_long_network_outage(store):
+    store.queue_push(Event("a", Category.ACIL, priority=0))
+    store._exec("UPDATE queue SET attempts=50")
+    store.cleanup(14)
+    assert store.queue_len() == 1
+    store._exec("UPDATE queue SET ts=ts-15*86400")
+    store.cleanup(14)
+    assert store.queue_len() == 0
+
+
+def test_event_that_always_fails_is_given_up(store):
+    d = Dispatcher(config(), store, Client(), LOG)
+
+    def broken(ev, qid):
+        raise ValueError("bad event")
+    d._send_event = broken
+    ev = Event("a", Category.ISM)
+    qid = store.queue_push(ev)
+    d._deliver(qid, ev, 19)
+    assert store.queue_len() == 1
+    d._deliver(qid, ev, 20)
+    assert store.queue_len() == 0
+
+
+def test_stop_while_a_slot_is_being_chosen(store):
+    ran = []
+    target = types.SimpleNamespace(KEY="ism", dwell_s=30, run_slot=lambda *a: ran.append(a))
+    s = Scheduler(config(), None, [], LOG, None, store)
+    s.stop()
+    s._run_action(("target", target, "normal"))
+    s._run_action(("adhoc", sched_mod.AdhocRequest(145.5, "fm", 10, 0)))
+    assert ran == [] and store._query("SELECT * FROM target_runs") == []
+
+
 # ------------------------------------------------------------- tools/deploy.sh
 SYSTEM = {      # bash functions in place of the real commands
     "id": "echo 0",
@@ -617,8 +660,8 @@ def machine(tmp_path):
 
     def deploy(*args, fault=""):
         later = time.time() + 1000      # the run of the new version
-        st._exec("INSERT INTO target_runs (target, started, ended) VALUES ('ism', ?, ?)",
-                 (later, None if fault == "idle" else later + 60))
+        st._exec("INSERT INTO target_runs (target, started, ended, reason) VALUES ('ism', ?, ?, ?)",
+                 (later, None if fault in ("idle", "pass") else later + 60, "uydu" if fault == "pass" else "normal"))
         env = os.environ | {f"BASH_FUNC_{name}%%": f"() {{ {body}\n}}" for name, body in SYSTEM.items()}
         env |= {"INSTALL_DIR": str(inst), "WATCH_S": "5", "CALLS": str(calls), "FAULT": fault}
         r = subprocess.run(["bash", str(new / "tools/deploy.sh"), *args], env=env, capture_output=True, text=True)
@@ -646,6 +689,11 @@ def test_deploy_goes_back_when_the_new_version_fails(machine, fault, reason):
     assert rc == 1 and reason in out and calls == ["stop", "start"] * 2, out
     assert (machine.inst / "run.py").read_text() == "old" and (machine.inst / "rtlsdr_telegram/deleted.py").exists()
     assert "ppm" not in (machine.inst / "config.yaml").read_text()
+
+
+def test_deploy_during_a_satellite_pass(machine):
+    rc, out, calls = machine.deploy(fault="pass")       # longer than the watch, so it has no end yet
+    assert rc == 0 and calls == ["stop", "start"], out
 
 
 def test_deploy_checks_the_new_version_before_the_stop(machine):

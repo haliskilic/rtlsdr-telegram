@@ -340,6 +340,8 @@ class Scheduler:
         _, target, reason = action
         duration = self._duration_for(target, reason)
         self._slot_stop.clear()
+        if self._stop.is_set():
+            return  # stop() came between choosing and starting; clear() has just wiped its signal
         run_id = self.st.run_start(target.KEY, reason)  # before last_run: if it fails the target keeps its turn
         self.state.current_target = target.KEY
         self.state.current_name = target.display_name()
@@ -367,6 +369,8 @@ class Scheduler:
         self.state.current_freq_text = f"{req.freq_mhz:.4f} MHz ({req.mode.upper()})"
         self.state.current_since = time.time()
         self._slot_stop.clear()
+        if self._stop.is_set():
+            return
         from .events import Event, Category
         from .channel_maps import describe
         from .targets.base import audio_attachment

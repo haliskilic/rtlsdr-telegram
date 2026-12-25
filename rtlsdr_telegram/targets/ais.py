@@ -127,6 +127,9 @@ class AISTarget(TargetBase):
                 rec["brg"] = bearing_deg(slat, slon, float(rec["lat"]), float(rec["lon"]))
             except (TypeError, ValueError):
                 pass
+        # distress transmitters: before a database write can fail
+        if mmsi[:3] in SART_PREFIXES:
+            self._sart_alarm(mmsi, rec)
         if first:
             is_new, _, _ = self.registry_touch("ship", mmsi, {"name": rec.get("name"), "type": rec.get("type")})
             rec["new"] = is_new
@@ -134,9 +137,7 @@ class AISTarget(TargetBase):
             # enrich the registry when the name arrives later
             if rec.get("name"):
                 self.registry_touch("ship", mmsi, {"name": rec.get("name"), "type": rec.get("type")})
-        # distress transmitters
         if mmsi[:3] in SART_PREFIXES:
-            self._sart_alarm(mmsi, rec)
             return
         # new + nearby vessel -> individual message; every new vessel in "each" mode
         mode = self.conf.get("report_mode", "summary")
@@ -176,9 +177,10 @@ class AISTarget(TargetBase):
     def _sart_alarm(self, mmsi, rec):
         prev = self.st.registry_get("ais_sart", mmsi)
         cooldown = float(self.conf.get("sart_realert_min", 30)) * 60
-        self.registry_touch("ais_sart", mmsi, {"name": rec.get("name")})
-        if prev and time.time() - prev["last_seen"] < cooldown:
+        if rec.get("alarmed") or (prev and time.time() - prev["last_seen"] < cooldown):
+            self.registry_touch("ais_sart", mmsi, {"name": rec.get("name")})
             return
+        rec["alarmed"] = True
         label = t(SART_PREFIXES[mmsi[:3]])
         body = [f"<b>{label}</b>", f"MMSI: <code>{mmsi}</code>", t("ais.sart_body")]
         ev = self.make_event(t("evt.ais_sart"), summary=f"⚠️ {label} — {mmsi}", body="\n".join(body),
@@ -187,6 +189,7 @@ class AISTarget(TargetBase):
                              dedup_key=f"sart-{mmsi}")
         ev.category = Category.ACIL
         self.emit(ev)
+        self.registry_touch("ais_sart", mmsi, {"name": rec.get("name")})    # after the alarm: it may fail
 
     def _finish_slot(self, elapsed: float):
         slot = getattr(self, "_slot", {})

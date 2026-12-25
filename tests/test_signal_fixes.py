@@ -5,6 +5,7 @@ import copy
 import json
 import logging
 import re
+import sqlite3
 import threading
 import time
 import types
@@ -377,6 +378,52 @@ def test_only_emergency_squawks_when_aircraft_reports_are_off(make):
     assert sent == [] and tgt.st.tallied[0][:2] == ("adsb_closest_km", 1.1)
     _fly(tgt, slot, (9.8, 2600), squawk="7700")
     assert [e.priority for e in sent] == [0]        # at once, not at the end of the slot
+
+
+@pytest.mark.parametrize("key", ["adsb", "ais"])
+def test_emergency_is_sent_although_the_database_cannot_be_written(make, key):
+    tgt, sent = make(key, report_mode="none", report_nearby_km=0)
+
+    def full(*a, **kw):
+        raise sqlite3.OperationalError("database or disk is full")
+    works, tgt.st._exec = tgt.st._exec, full
+    tgt._slot, tgt._messages, tgt._quality = {}, 0, {}
+    line = json.dumps({"mmsi": 970123456, "lat": 50.1, "lon": 10.0})
+
+    def receive():
+        if key == "adsb":
+            _fly(tgt, tgt._slot, (40, 30000), squawk="7700")
+        else:
+            tgt._on_json(line)
+    with pytest.raises(sqlite3.Error):
+        receive()
+    assert [e.priority for e in sent] == [0]
+    # nothing half-written may count as "already reported" later, and a normal slot reports once
+    tgt.st._exec = works
+    assert tgt.st.registry_get("adsb_emerg" if key == "adsb" else "ais_sart",
+                               "abc123-7700" if key == "adsb" else "970123456") is None
+    tgt._slot = {}
+    for _ in range(3):
+        receive()
+    assert len(sent) == 2
+
+
+def test_failed_registry_commit_is_rolled_back(make):
+    tgt, _ = make("adsb")
+    real = tgt.st._conn
+
+    class Conn:
+        def __getattr__(self, name):
+            return getattr(real, name)
+
+        def commit(self):
+            raise sqlite3.OperationalError("disk I/O error")
+    tgt.st._conn = Conn()
+    with pytest.raises(sqlite3.Error):
+        tgt.registry_touch("aircraft", "abc123")
+    tgt.st._conn = real
+    tgt.st.kv_set("x", 1)
+    assert tgt.registry_touch("aircraft", "abc123")[0] is True      # still new
 
 
 def _readsb(tgt, tmp_path, script):
