@@ -28,6 +28,15 @@ class Classification:
     voiced: float           # fraction of frames with a clear pitch
     level_std_db: float     # syllabic level variation
     flatness: float         # median spectral flatness in the voice band (noise ~0.55)
+    wander: float = 0.0     # relative spread of the pitch period
+    rhythm: float = 0.0     # rhythm_regularity()
+    tone: float = 0.0       # fraction of frames that are a bare tone
+    rule: str = ""          # the limits that ruled out speech ("" = the score alone decided)
+
+    def measures(self) -> str:
+        """The numbers for the log, so that a wrongly dropped transmission can be judged later."""
+        return (f"pitch {self.voiced:.2f}, wander {self.wander:.3f}, level {self.level_std_db:.1f} dB, "
+                f"flatness {self.flatness:.2f}, rhythm {self.rhythm:.2f}, tone {self.tone:.2f}")
 
 
 def carrier_gate(z: np.ndarray, rate: int, snr_db: float) -> tuple[np.ndarray, slice]:
@@ -113,11 +122,11 @@ def rhythm_regularity(level_db: np.ndarray, hop_s: float = 0.02) -> float:
     return float(np.clip(r[peaks].max(), 0, 1)) if len(peaks) else 0.0
 
 
-def classify(voice: np.ndarray, rate: int = AUDIO_RATE) -> Classification:
+def classify(voice: np.ndarray, rate: int = AUDIO_RATE, *, fm: bool = False) -> Classification:
     """Tell speech from tones, data and noise using pitch, syllabic rhythm and spectral shape."""
     n, hop = int(rate * 0.04), int(rate * 0.02)
     if len(voice) < n * 5:
-        return Classification(DATA, 0.0, 0.0, 0.0, 1.0)
+        return Classification(DATA, 0.0, 0.0, 0.0, 1.0, rule="too short")
     frames = np.lib.stride_tricks.sliding_window_view(voice, n)[::hop]
     win = np.hanning(n).astype(np.float32)
     nfft = 2 * n
@@ -150,13 +159,17 @@ def classify(voice: np.ndarray, rate: int = AUDIO_RATE) -> Classification:
     wander = float(np.std(lags) / np.mean(lags)) if len(lags) > 3 else 0.0
     score = (min(1.0, voiced / 0.35) * 0.45 + min(1.0, std / 4.0) * 0.30
              + float(np.clip((0.50 - flatness) / 0.25, 0, 1)) * 0.25)
-    if voiced < 0.08 or std < 1.2 or (wander < 0.01 and len(lags) > 20):
+    rhythm = rhythm_regularity(level)
+    # Beeps with data in between (159.1 MHz, live) reach 0.09 in 38 s of FM, speech stays far
+    # above that. Short pieces and AM keep the low limit: weakly modulated AM talk drops to 0.15.
+    min_voiced = 0.15 if fm and len(voice) > 8 * rate else 0.08
+    rules = [name for name, hit in (("pitch", voiced < min_voiced), ("level", std < 1.2),
+                                    ("fixed pitch", wander < 0.01 and len(lags) > 20),
+                                    ("rhythm", rhythm > 0.7), ("tone", tone_frac > 0.5)) if hit]
+    if rules:
         score = min(score, 0.3)
-    if rhythm_regularity(level) > 0.7:
-        score = min(score, 0.3)
-    if tone_frac > 0.5:
-        return Classification(TONE, min(score, 0.3), voiced, std, flatness)
-    return Classification(SPEECH if score >= 0.5 else DATA, float(score), voiced, std, flatness)
+    kind = TONE if tone_frac > 0.5 else SPEECH if score >= 0.5 else DATA
+    return Classification(kind, float(score), voiced, std, flatness, wander, rhythm, tone_frac, "+".join(rules))
 
 
 def denoise(voice: np.ndarray, rate: int = AUDIO_RATE, max_atten_db: float = 12.0) -> np.ndarray:

@@ -30,7 +30,7 @@ class EmergencyTarget(TargetBase):
         "enabled": True, "priority": 0, "dwell_s": 35, "period_s": 240,
         "dwell_406_s": 25, "dwell_121_s": 10,
         "gain": "auto", "open_snr_db": 9.0,
-        "watch_406": True, "band_406": [406.0, 406.1],
+        "watch_406": True, "band_406": [405.97, 406.13],     # 406.0-406.1 plus receiver and beacon error
         "watch_121_5": True, "freq_121_5_mhz": 121.5,
         "sustain_s": 3.0, "record_121_5": True, "suppress_repeat_s": 300,
     }
@@ -64,8 +64,8 @@ class EmergencyTarget(TargetBase):
     # ------------------------------------------------------------- 406 MHz
     def _scan_406(self, stop_event, secs):
         """Catch 0.44/0.52 s bursts anywhere in the band and decode them."""
-        lo, hi = self.conf.get("band_406", [406.0, 406.1])
-        chans = [Channel(f * 1000.0) for f in range(int(lo * 1000) + 5, int(hi * 1000) - 4, 2)]
+        lo, hi = self.conf.get("band_406", [405.97, 406.13])
+        chans = [Channel(f * 1000.0) for f in range(round(lo * 1000) + 5, round(hi * 1000) - 4, 2)]
         center = (lo + hi) / 2 * 1e6 + 150_000
         gain = self.audio.gain_for(center, self.conf.get("gain", "auto"), stop_event)
         bank = ChannelBank(center, 960_000, chans, bw_hz=3000, open_db=float(self.conf.get("open_snr_db", 9)),
@@ -103,8 +103,9 @@ class EmergencyTarget(TargetBase):
     # ----------------------------------------------------------- 121.5 MHz
     def _watch_121_5(self, stop_event, secs):
         freq = int(float(self.conf.get("freq_121_5_mhz", 121.5)) * 1e6)
+        # 16 kHz: an old transmitter may be 50 ppm (6 kHz) off and must still be heard
         segs = self.audio.record_window(
-            freq, secs, stop_event, mode="am", gain=self.conf.get("gain", "auto"), bw_hz=8000,
+            freq, secs, stop_event, mode="am", gain=self.conf.get("gain", "auto"), bw_hz=16000,
             open_snr_db=float(self.conf.get("open_snr_db", 9)), hangover_s=1.0,
             min_segment_s=float(self.conf.get("sustain_s", 3.0)), max_segment_s=30,
             prefix="emerg121", accept="elt", overtime_s=10)

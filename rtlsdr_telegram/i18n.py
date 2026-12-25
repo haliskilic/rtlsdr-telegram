@@ -143,6 +143,8 @@ EN: dict[str, str] = {
     "iss.max_el": "Max elevation", "iss.peak": "Peak level",
     "iss.no_signal_summary": "ISS pass monitored, no transmission (max {el}°)",
     "iss.no_signal_body": "The ISS pass window was monitored but no signal was captured. ISS voice/SSTV is only transmitted during scheduled events.",
+    "iss.tool_failed_summary": "ISS pass not monitored, the receiver did not run (max {el}°)",
+    "iss.tool_failed_body": "Reception ended long before the pass did, so nothing was recorded. See the log (tool missing, dongle busy or a crash).",
     "iss.packet_summary": "ISS digipeater packet: {src}", "iss.caption": "ISS 145.800 MHz", "iss.sstv_caption": "ISS SSTV",
     # ---- Inmarsat ----
     "inmarsat.name": "Inmarsat STD-C", "inmarsat.band": "~1.5 GHz Inmarsat (L-band)",
@@ -345,6 +347,8 @@ TR: dict[str, str] = {
     "iss.max_el": "Maks. irtifa", "iss.peak": "Tepe seviye",
     "iss.no_signal_summary": "ISS geçişi dinlendi, yayın yok (maks {el}°)",
     "iss.no_signal_body": "ISS geçiş penceresi dinlendi ancak sinyal yakalanmadı. ISS sesi/SSTV'si yalnızca planlı etkinliklerde yayınlanır.",
+    "iss.tool_failed_summary": "ISS geçişi dinlenemedi, alıcı çalışmadı (maks {el}°)",
+    "iss.tool_failed_body": "Alım geçiş bitmeden çok önce durdu; kayıt alınamadı. Günlüğe bakın (araç eksik, dongle meşgul veya çökme).",
     "iss.packet_summary": "ISS dijipiter paketi: {src}", "iss.caption": "ISS 145.800 MHz", "iss.sstv_caption": "ISS SSTV",
     "inmarsat.name": "Inmarsat STD-C", "inmarsat.band": "~1.5 GHz Inmarsat (L-bant)",
     "evt.inmarsat_msg": "Inmarsat Mesaj", "evt.inmarsat_setup": "Inmarsat Kurulum",

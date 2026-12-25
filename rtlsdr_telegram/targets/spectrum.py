@@ -15,12 +15,14 @@ Operation:
   5. The baseline is updated with EMA (anomaly bins adapt slowly).
 
 The first few sweeps are "learning" sweeps (no alarms until the profile matures).
+A signal is reported only when a second sweep, hours later, shows it again.
 Repeated reports of the same ongoing signal are suppressed for `repeat_min`.
 """
 from __future__ import annotations
 
 import json
 import math
+import os
 import threading
 import time
 from collections import defaultdict
@@ -49,12 +51,14 @@ class SpectrumTarget(TargetBase):
         "scan_start_mhz": 24.0, "scan_end_mhz": 1766.0, "bin_khz": 25,
         "gain": "auto", "integration_s": 1, "threshold_db": 10.0,
         "min_abs_floor_db": 6.0, "ema_alpha": 0.2, "learn_scans": 3,
-        "max_anomalies_per_slot": 4, "min_bandwidth_khz": 25,
+        "max_anomalies_per_slot": 1, "min_bandwidth_khz": 25,
         "waterfall": True,
         "sub_range_max_mhz": 200,
         "repeat_min": 60,              # the same anomaly is reported again at most every N minutes
         "focus_capture_s": 12,         # focused waterfall capture duration per anomaly
     }
+    BASELINE_VERSION = 2               # files without a version hold every bin twice, with its maximum
+    SIGHTING_S = 48 * 3600             # a signal that does not come back within this time is forgotten
 
     def tools_available(self):
         ok = self.sdr.bin_rtl_power is not None
@@ -100,7 +104,7 @@ class SpectrumTarget(TargetBase):
         a, b = subs[idx]
         self.st.kv_set("spectrum_rotation_idx", (idx + 1) % len(subs))
         self.log.info("spectrum: sweeping %.0f–%.0f MHz (%d/%d)", a, b, idx + 1, len(subs))
-        budget = int(self.conf.get("max_anomalies_per_slot", 4))
+        budget = int(self.conf.get("max_anomalies_per_slot", 1))
         self._scan_subrange(a, b, duration_s, stop_event, budget)
 
     def _scan_subrange(self, start_mhz, end_mhz, secs, stop_event, budget) -> int:
@@ -203,11 +207,24 @@ class SpectrumTarget(TargetBase):
         emitted = 0
         # the dongle's own clock harmonics are not transmissions
         groups = [g for g in groups if not (g["f_hi"] - g["f_lo"] < 0.06 and is_clock_spur(g["peak_f"] * 1e6, 26e3))]
-        for g in groups[:budget]:
+        for g in self._seen_before(groups):
+            if emitted >= budget:
+                break
             if g["f_hi"] - g["f_lo"] + 0.001 < min_bw and g["peak_over"] < thr + 6:
                 pass  # a single strong bin is still worth reporting
             emitted += self._emit_anomaly(g, series, start_mhz, end_mhz, noise_floor)
         return emitted
+
+    def _seen_before(self, groups: list[dict]) -> list[dict]:
+        """Remember what this sweep shows and return the groups an earlier sweep showed as well."""
+        now = time.time()
+        seen = {f: ts for f, ts in (self.st.kv_get("spectrum_sightings", {}) or {}).items()
+                if now - ts < self.SIGHTING_S}
+        # the peak of the same signal may move by a bin or two between sweeps
+        again = [g for g in groups if any(g["f_lo"] - 0.05 <= float(f) <= g["f_hi"] + 0.05 for f in seen)]
+        seen.update({f"{g['peak_f']:.4f}": now for g in groups})
+        self.st.kv_set("spectrum_sightings", seen)
+        return again
 
     # ------------------------------------------------------- baseline file
     def _baseline_path(self, key: str):
@@ -223,12 +240,17 @@ class SpectrumTarget(TargetBase):
         if not path.exists():
             return {}, 0
         try:
-            z = np.load(path)
-            freqs = z["freqs"]; vals = z["vals"]; scans = int(z["scans"])
-            return {float(f): float(v) for f, v in zip(freqs, vals)}, scans
+            with np.load(path) as z:
+                version = int(z["version"]) if "version" in z else 1
+                ppm = float(z["ppm"]) if "ppm" in z else 0.0
+                if version == self.BASELINE_VERSION and abs(ppm - self.sdr.ppm) <= 1:
+                    return {f"{f:.4f}": float(v) for f, v in zip(z["freqs"], z["vals"])}, int(z["scans"])
+            # another ppm moves every signal by several bins: all of them would look new
+            os.replace(path, f"{path}.eski")
+            self.log.info("baseline %s (format %d, %g ppm) set aside, learning again", key, version, ppm)
         except Exception as e:
             self.log.warning("baseline load failed (%s): %s", key, e)
-            return {}, 0
+        return {}, 0
 
     def _save_baseline(self, key: str, base: dict, scans: int, noise_floor: float) -> None:
         if not HAVE_NUMPY:
@@ -238,7 +260,8 @@ class SpectrumTarget(TargetBase):
             items = sorted((float(k), float(v)) for k, v in base.items())
             np.savez(self._baseline_path(key), freqs=np.array([f for f, _ in items], dtype=np.float64),
                      vals=np.array([v for _, v in items], dtype=np.float32), scans=scans,
-                     noise_floor=noise_floor, updated=time.time())
+                     noise_floor=noise_floor, updated=time.time(),
+                     version=self.BASELINE_VERSION, ppm=self.sdr.ppm)
         except Exception as e:
             self.log.warning("baseline save failed (%s): %s", key, e)
 

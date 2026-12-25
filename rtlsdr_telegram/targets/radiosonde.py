@@ -23,7 +23,7 @@ from pathlib import Path
 
 import numpy as np
 
-from ..events import Category, PRIO_IMPORTANT
+from ..events import Category, PRIO_IMPORTANT, esc
 from ..geo import haversine_km, bearing_deg, compass
 from ..i18n import t
 from ..sdr.receiver import is_clock_spur, u8_to_iq
@@ -205,7 +205,7 @@ class RadiosondeTarget(TargetBase):
         self.st.registry_set_data("sonde", serial, data)
 
         phase_label = t(f"sonde.phase.{phase}")
-        body = [f"{t('sonde.serial')}: {serial}", f"{t('sonde.altitude')}: {alt:.0f} m ({t('sonde.peak')} {peak_alt:.0f} m)",
+        body = [f"{t('sonde.serial')}: {esc(serial)}", f"{t('sonde.altitude')}: {alt:.0f} m ({t('sonde.peak')} {peak_alt:.0f} m)",
                 f"{t('sonde.vspeed')}: {vv:+.1f} m/s", f"{t('sonde.phase')}: {phase_label}"]
         pred = ""
         if burst or phase in ("descent", "burst"):

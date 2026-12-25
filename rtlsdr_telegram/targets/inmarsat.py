@@ -14,7 +14,7 @@ from __future__ import annotations
 import threading
 import time
 
-from ..events import Category
+from ..events import Category, esc
 from ..i18n import t
 from ..proc import shell_pipeline
 from .base import TargetBase
@@ -98,7 +98,7 @@ class InmarsatTarget(TargetBase):
             if len(line) < 4:
                 return
             ev = self.make_event(t("evt.inmarsat_msg"), summary=line[:120],
-                                 body=f"<code>{line[:900]}</code>", freq_mhz=self.conf.get("freq_mhz"),
+                                 body=f"<code>{esc(line[:900])}</code>", freq_mhz=self.conf.get("freq_mhz"),
                                  priority=self.priority)
             self.emit(ev)
         self.run_tool_lines(shell_pipeline(cmd), stop_event, duration_s, on_line,

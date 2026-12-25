@@ -11,7 +11,7 @@ import json
 import threading
 import time
 
-from ..events import Category
+from ..events import Category, esc
 from ..i18n import t
 from .base import TargetBase
 
@@ -95,12 +95,12 @@ class ACARSTarget(TargetBase):
         is_new, _, _ = self.registry_touch("acars_ac", key, {"tail": tail or None, "flight": flight or None})
         if not self.conf.get("report_all", True) and not is_new and not text:
             return
-        body = [f"{t('acars.tail')}: {tail or '—'}", f"{t('acars.flight')}: {flight or '—'}",
-                f"{t('acars.label')}: {label or '—'}"]
+        body = [f"{t('acars.tail')}: {esc(tail or '—')}", f"{t('acars.flight')}: {esc(flight or '—')}",
+                f"{t('acars.label')}: {esc(label or '—')}"]
         if d.get("msgno"):
-            body.append(f"{t('acars.msgno')}: {d['msgno']}")
+            body.append(f"{t('acars.msgno')}: {esc(d['msgno'])}")
         if text:
-            body.append(f"\n<b>{t('acars.message')}:</b>\n<code>{self._trim(text)}</code>")
+            body.append(f"\n<b>{t('acars.message')}:</b>\n<code>{esc(self._trim(text))}</code>")
         summary = f"ACARS {reg}" + (f" · {label}" if label else "")
         ev = self.make_event(
             t("evt.acars"), summary=summary, body="\n".join(body),
@@ -147,10 +147,10 @@ class ACARSTarget(TargetBase):
         sig = vdl2.get("sig_level")
         key = reg or flight or icao or "?"
         is_new, _, _ = self.registry_touch("vdl2_ac", str(key), {"reg": reg or None, "icao": icao})
-        body = [f"ICAO: <code>{icao or '—'}</code>", f"{t('acars.tail')}: {reg or '—'}",
-                f"{t('acars.flight')}: {flight or '—'}"]
+        body = [f"ICAO: <code>{esc(icao or '—')}</code>", f"{t('acars.tail')}: {esc(reg or '—')}",
+                f"{t('acars.flight')}: {esc(flight or '—')}"]
         if text:
-            body.append(f"\n<b>{t('acars.message')}:</b>\n<code>{self._trim(text)}</code>")
+            body.append(f"\n<b>{t('acars.message')}:</b>\n<code>{esc(self._trim(text))}</code>")
         summary = f"VDL2 {key}"
         ev = self.make_event(
             t("evt.vdl2"), summary=summary, body="\n".join(body),
@@ -176,7 +176,7 @@ class ACARSTarget(TargetBase):
         if not self._overflow:
             return
         n = len(self._overflow)
-        body = "\n".join(f"• {l}" for l in self._overflow[:30])
+        body = "\n".join(f"• {esc(l)}" for l in self._overflow[:30])
         if n > 30:
             body += "\n" + t("acars.more", n=n - 30)
         ev = self.make_event(t("evt.acars_overflow", label=label), summary=t("acars.overflow_summary", n=n, label=label),

@@ -11,7 +11,7 @@ from __future__ import annotations
 import json
 import threading
 
-from ..events import Category
+from ..events import Category, esc
 from ..i18n import t
 from .base import TargetBase, SlotCollector
 
@@ -92,12 +92,12 @@ class ISMTarget(TargetBase):
         if not is_new and not readings:
             return
 
-        body = [f"{t('ism.model')}: {model}", f"{t('ism.id')}: {dev_id}"]
+        body = [f"{t('ism.model')}: {esc(model)}", f"{t('ism.id')}: {esc(dev_id)}"]
         if channel is not None:
-            body.append(f"{t('ism.channel')}: {channel}")
+            body.append(f"{t('ism.channel')}: {esc(channel)}")
         if readings:
             body.append("")
-            body.extend(readings)
+            body.extend(esc(r) for r in readings)
         summary = ((t("ism.new_prefix", kind=kind) + f": {model}") if is_new else f"{model}") + (f" (#{dev_id})" if dev_id != "" else "")
         ev = self.make_event(
             f"ISM {kind}", summary=summary, body="\n".join(body),
@@ -108,7 +108,7 @@ class ISMTarget(TargetBase):
         if is_new:
             # new devices are flushed at the end of the slot, individually or as one summary (flood control)
             line = f"• {kind}: {model} #{dev_id}" + (f" ({readings[0].split(':')[-1].strip()})" if readings else "")
-            self._collector.add(line, ev, sort_key=float(rssi) if isinstance(rssi, (int, float)) else -99)
+            self._collector.add(esc(line), ev, sort_key=float(rssi) if isinstance(rssi, (int, float)) else -99)
         else:
             self.emit(ev)
 

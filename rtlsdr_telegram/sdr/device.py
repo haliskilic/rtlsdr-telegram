@@ -16,6 +16,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from ..proc import ManagedProcess, run_capture, which
+from .receiver import set_crystal_ppm
 
 
 class SdrError(Exception):
@@ -59,6 +60,7 @@ class SdrManager:
         self.sample_rate = int(sdr.get("sample_rate", 2400000))
         self.gain = sdr.get("gain", 40)
         self.ppm = int(sdr.get("ppm", 0))
+        set_crystal_ppm(self.ppm)
         self.bias_tee = bool(sdr.get("bias_tee", False))
         self.library_path = sdr.get("library_path", "")
         self._lock = threading.RLock()

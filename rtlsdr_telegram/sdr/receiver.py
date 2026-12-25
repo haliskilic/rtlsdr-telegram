@@ -27,14 +27,23 @@ from scipy import signal as sps
 
 R820T_GAINS = (49.6, 44.5, 40.2, 36.4, 32.8, 28.0, 22.9, 19.7, 15.7, 12.5, 7.7, 3.7)
 XTAL_HZ = 28.8e6
+_xtal_scale = 1.0       # 1 + sdr.ppm / 1e6
+
+
+def set_crystal_ppm(ppm: float) -> None:
+    """SdrManager passes sdr.ppm here once, so that every caller of is_clock_spur() agrees."""
+    global _xtal_scale
+    _xtal_scale = 1 + ppm / 1e6
 
 
 def is_clock_spur(freq_hz: float, tol_hz: float = 2500.0) -> bool:
     """True for the dongle's own birdies.
 
     The 28.8 MHz reference (and its half, 14.4 MHz) and the 48 MHz USB clock (24 MHz)
-    leak into the tuner; their harmonics look like strong, perfectly steady carriers."""
-    for base in (XTAL_HZ / 2, 24e6):
+    leak into the tuner; their harmonics look like strong, perfectly steady carriers.
+    With a ppm correction the scale shows true frequencies and the harmonics move off
+    the round numbers by that amount (65 ppm: 144.0 -> 144.0094 MHz)."""
+    for base in (XTAL_HZ / 2 * _xtal_scale, 24e6 * _xtal_scale):
         k = round(freq_hz / base)
         if k > 0 and abs(freq_hz - k * base) <= tol_hz:
             return True
@@ -344,7 +353,9 @@ class GainCalibrator:
 
 def run_bank(sdr, bank: ChannelBank, seconds: float, stop_event, *, gain, on_segment,
              logger, overtime_s: float = 20.0) -> dict:
-    """Stream from the dongle into the bank. An open transmission may finish after the deadline."""
+    """Stream from the dongle into the bank. A transmission that began inside the window may
+    finish after the deadline; one that was there from the start is most likely a carrier
+    that never stops, and waiting for it only takes time from the other windows."""
     sdr.wait_ready()
     cmd = sdr.iq_cmd(int(bank.center), bank.fs, gain=gain)
     clip = 0.0
@@ -354,7 +365,8 @@ def run_bank(sdr, bank: ChannelBank, seconds: float, stop_event, *, gain, on_seg
         settle = int(0.1 / bank.hop_s)
         while not stop_event.is_set():
             now = time.time() - t0
-            if now >= seconds and (not bank.open or now >= seconds + overtime_s):
+            if now >= seconds and (now >= seconds + overtime_s
+                                   or not any(o.start * bank.hop_s > 2 for o in bank.open.values())):
                 break
             raw = st.read(3.0 if blocks else 6.0)      # opening is slow on a busy machine
             if raw is None:

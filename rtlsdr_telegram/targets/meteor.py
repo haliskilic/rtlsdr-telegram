@@ -4,6 +4,9 @@ Tool: SatDump (live mode). On every visible pass SatDump runs the LRPT
 pipeline; when the pass ends the product images (PNG) are collected and sent
 as one event. Pass times come from TLE data (satellites.py).
 
+A pass without an image is only counted for the daily summary (`report_empty_passes`
+sends a message for it); a SatDump failure is always reported.
+
 Note: NOAA's analog APT satellites were switched off in 2025; only Meteor-M is
 targeted.
 """
@@ -11,6 +14,7 @@ from __future__ import annotations
 
 import glob
 import os
+import re
 import shutil
 import tempfile
 import threading
@@ -18,9 +22,10 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
-from ..events import Category, Attachment
+from ..events import Category, Attachment, esc
 from ..i18n import t
 from .base import TargetBase
+from .tally import tally_pass
 
 
 class MeteorTarget(TargetBase):
@@ -37,11 +42,13 @@ class MeteorTarget(TargetBase):
             {"name": "METEOR-M2 4", "norad": 59051, "freq_mhz": 137.1, "pipeline": "meteor_m2-x_lrpt_80k"},
         ],
         "max_images": 6,
+        "report_empty_passes": False,   # a message for every pass without an image
     }
 
     def __init__(self, key, ctx):
         super().__init__(key, ctx)
         self.predictor = None  # assigned by the application
+        self._peak_snr = 0.0   # best SNR SatDump reported during the pass (dB)
 
     def tools_available(self):
         ok = self.cfg.which("satdump") is not None
@@ -95,7 +102,7 @@ class MeteorTarget(TargetBase):
             self.pass_done_until(set_ts)
             return
         if getattr(self, "_attempt_key", None) != key:
-            self._attempt_key, self._attempts = key, 0
+            self._attempt_key, self._attempts, self._peak_snr = key, 0, 0.0
         self._attempts += 1
         started = time.time()
         rc, images = self._run_pass(p, sat, stop_event, duration_s)
@@ -115,10 +122,13 @@ class MeteorTarget(TargetBase):
         self._done_key = key
         self._pending = None
         self.pass_done_until(set_ts)
+        tally_pass(self.st, sat["name"], bool(images), self._peak_snr)
         if images:
             self._report_images(images, sat, p)
         else:
-            self._report_no_image(sat, p, rc, tool_failed=(rc not in (0, None) and ran_s < 20))
+            # a crash, or an end long before its time (-15: stopped by us)
+            failed = not stop_event.is_set() and (ran_s < duration_s / 2 or rc not in (0, None, -15))
+            self._report_no_image(sat, p, rc, tool_failed=failed)
 
     def _run_pass(self, p, sat, stop_event, duration_s) -> tuple[int, list[str]]:
         """Run SatDump for the pass; returns (exit code, kept image paths)."""
@@ -139,10 +149,16 @@ class MeteorTarget(TargetBase):
             cmd += ["--ppm_correction", str(self.sdr.ppm)]
         self.log.info("Meteor pass: %s, max elevation %.0f°, %.0f s", sat["name"], p.max_elevation, p.duration_s)
         rc = self.run_tool_lines(cmd, stop_event, timeout + 15, lambda l: None,
-                                 name="satdump", log_name="satdump")
+                                 name="satdump", log_name="satdump", on_stderr=self._on_progress)
         images = self._keep_images(outdir, sat)
         shutil.rmtree(outdir, ignore_errors=True)
         return rc, images
+
+    def _on_progress(self, line: str) -> None:
+        # "(I) Progress -nan%, SNR : 0.000000dB, Peak SNR: 0.000000dB"
+        m = re.search(r"Peak SNR\s*:\s*(\d+(?:\.\d+)?)", line)
+        if m:
+            self._peak_snr = max(self._peak_snr, float(m.group(1)))
 
     def _keep_images(self, outdir: Path, sat) -> list[str]:
         """Copy the useful product images out of the temporary directory; returns kept paths."""
@@ -184,14 +200,16 @@ class MeteorTarget(TargetBase):
         atts = [Attachment("photo", img, caption=f"{sat['name']} — {os.path.basename(img)}") for img in images]
         ev = self.make_event(
             self.display_name(), summary=t("meteor.summary", sat=sat["name"], n=len(images), el=f"{p.max_elevation:.0f}"),
-            body=(f"{t('meteor.satellite')}: {sat['name']}\n{t('meteor.frequency')}: {sat['freq_mhz']:.3f} MHz\n"
+            body=(f"{t('meteor.satellite')}: {esc(sat['name'])}\n{t('meteor.frequency')}: {sat['freq_mhz']:.3f} MHz\n"
                   f"{t('meteor.max_el')}: {p.max_elevation:.0f}°\n{t('meteor.images')}: {t('meteor.images_n', n=len(images))}"),
             freq_mhz=sat["freq_mhz"], priority=self.priority, attachments=atts,
             duration_s=p.duration_s, time_utc=p.rise)
         self.emit(ev)
 
     def _report_no_image(self, sat, p, rc, *, tool_failed: bool) -> None:
-        self.log.info("Meteor pass produced no image (%s, rc=%s)", sat["name"], rc)
+        self.log.info("Meteor pass produced no image (%s, rc=%s, peak SNR %.1f dB)", sat["name"], rc, self._peak_snr)
+        if not tool_failed and not self.conf.get("report_empty_passes", False):
+            return
         el = f"{p.max_elevation:.0f}"
         body = t("meteor.tool_failed_body", rc=rc, el=el) if tool_failed else t("meteor.no_image_body", el=el)
         ev = self.make_event(

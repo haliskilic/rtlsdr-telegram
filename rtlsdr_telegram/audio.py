@@ -60,6 +60,7 @@ class AudioRecorder:
         self.min_free_pct = float(cfg.get("paths.min_free_disk_pct", 10) or 0)
         self._disk_warned = 0.0
         self.rejected: dict[str, int] = {}
+        self.not_speech = 0             # transmissions the last record_channels() call judged and dropped
         self.last_stats: dict = {}
         try:
             from zoneinfo import ZoneInfo
@@ -105,6 +106,7 @@ class AudioRecorder:
                 "modulated" - anything except a bare carrier (SSTV, ad-hoc scans)
                 "elt"       - only the 121.5 MHz distress siren
         """
+        self.not_speech = 0
         if not self.disk_ok():
             stop_event.wait(min(duration_s, 5))
             return []
@@ -144,9 +146,10 @@ class AudioRecorder:
                  min_score: float, prefix: str) -> Segment | None:
         f_mhz = r.channel.freq_hz / 1e6
 
-        def reject(why):
+        def reject(why, measures=""):
             self.rejected[why] = self.rejected.get(why, 0) + 1
-            self.log.info("%s %.4f MHz: %.1f s, SNR %.0f dB dropped (%s)", prefix, f_mhz, r.open_s, r.snr_db, why)
+            self.log.info("%s %.4f MHz: %.1f s, SNR %.0f dB dropped (%s)%s", prefix, f_mhz, r.open_s, r.snr_db, why,
+                          f": {measures}" if measures else "")
 
         if r.open_s < min_s:
             return reject("short")
@@ -154,20 +157,24 @@ class AudioRecorder:
         audio, offset, mod = (dsp.demod_am if am else dsp.demod_fm)(r.iq[span], r.rate)
         g = gate[span]
         audio = audio * g[len(g) - len(audio):]
+        rf = f"offset {offset:+.0f} Hz, " + (f"depth {mod:.2f}" if am else f"deviation {mod:.0f} Hz")
         if is_clock_spur(r.channel.freq_hz + offset, 600) and mod < (0.1 if am else 700):
-            return reject("receiver spur")
+            return reject("receiver spur", rf)
         voice = dsp.to_voice_band(audio, r.rate, deemphasis=not am)
-        c = dsp.classify(voice)
+        c = dsp.classify(voice, fm=not am)
+        measures = f"{c.measures()}, {rf}"
         if accept == "elt":
             if dsp.elt_sweep_score(voice) < 0.5:
-                return reject("no ELT sweep")
+                return reject("no ELT sweep", measures)
         elif accept == "speech":
             if c.kind != dsp.SPEECH or c.speech_score < min_score:
-                return reject(f"not speech: {c.kind}, score {c.speech_score:.2f}")
+                self.not_speech += 1
+                return reject(f"not speech: {c.kind}, score {c.speech_score:.2f}", f"rule {c.rule or 'score'}, {measures}")
             if r.snr_db < 12 and r.open_s < 2.5:
-                return reject("too weak and short to judge")
+                self.not_speech += 1
+                return reject("too weak and short to judge", measures)
         elif mod < (0.04 if am else 250):
-            return reject("bare carrier")
+            return reject("bare carrier", measures)
         if accept == "speech":
             voice = dsp.denoise(voice)
         voice = dsp.normalize(voice)

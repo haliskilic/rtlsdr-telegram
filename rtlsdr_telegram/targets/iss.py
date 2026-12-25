@@ -5,8 +5,9 @@ During the TLE-computed pass window the selected mode runs:
   - sstv: 145.800 MHz FM recording + SSTV decoding (if an external decoder is configured).
   - aprs: 145.825 MHz FM packets (ISS digipeater) -> multimon-ng/aprslib.
 
-ISS voice/SSTV is only transmitted during events; a pass without a signal
-produces a short "pass monitored, no transmission" note.
+ISS voice/SSTV is only transmitted during events; a pass without a signal is only
+counted for the daily summary (`report_empty_passes` sends a short "pass monitored,
+no transmission" note for it). A receiver that did not run is always reported.
 """
 from __future__ import annotations
 
@@ -16,10 +17,11 @@ import threading
 import time
 from pathlib import Path
 
-from ..events import Category, Attachment
+from ..events import Category, Attachment, esc
 from ..i18n import t
 from ..proc import shell_pipeline
 from .base import TargetBase, audio_attachment
+from .tally import tally_pass
 
 
 class ISSTarget(TargetBase):
@@ -33,11 +35,13 @@ class ISSTarget(TargetBase):
         "mode": "voice", "voice_freq_mhz": 145.800, "aprs_freq_mhz": 145.825,
         "gain": "auto", "open_snr_db": 9.0, "transcribe_language": "en",
         "sstv_decoder_cmd": "",
+        "report_empty_passes": False,   # a message for every pass without a transmission
     }
 
     def __init__(self, key, ctx):
         super().__init__(key, ctx)
         self.predictor = None
+        self._peak_snr = 0.0   # best transmission of the pass (dB)
 
     def tools_available(self):
         ok = self.sdr.bin_rtl_sdr is not None and self.sdr.bin_rtl_fm is not None
@@ -81,6 +85,7 @@ class ISSTarget(TargetBase):
         mode = self.conf.get("mode", "voice")
         self.log.info("ISS pass: max elevation %.0f°, %.0f s, mode=%s", p.max_elevation, p.duration_s, mode)
         started = time.time()
+        self._peak_snr = 0.0
         if mode == "aprs":
             got = self._run_aprs(stop_event, duration_s, p)
         else:
@@ -100,8 +105,12 @@ class ISSTarget(TargetBase):
         self._done_key = key
         self._pending = None
         self.pass_done_until(set_ts)
+        tally_pass(self.st, "ISS", got, self._peak_snr)
         if not got:
-            self._no_signal(p)
+            # the receiver ended long before its time: nobody listened to this pass
+            failed = not stop_event.is_set() and ran_s < duration_s / 2
+            if failed or self.conf.get("report_empty_passes", False):
+                self._no_signal(p, failed)
 
     def _run_voice(self, stop_event, duration_s, p, sstv=False) -> bool:
         freq_hz = int(self.conf.get("voice_freq_mhz", 145.8) * 1e6)
@@ -112,6 +121,7 @@ class ISSTarget(TargetBase):
             channel="ISS 145.800", prefix="iss", accept="modulated", overtime_s=0)
         if not segs:
             return False
+        self._peak_snr = max(seg.snr_db for seg in segs)
         for seg in segs:
             atts = [audio_attachment(seg.final_path, caption=t("iss.caption"))]
             images = self._try_sstv(seg.final_path) if sstv else []
@@ -178,16 +188,17 @@ class ISSTarget(TargetBase):
                 frame = line.split("APRS:", 1)[1].strip()
                 src = frame.split(">")[0] if ">" in frame else "?"
                 ev = self.make_event(t("evt.iss_packet"), summary=t("iss.packet_summary", src=src),
-                                     body=f"<code>{frame[:200]}</code>", freq_mhz=145.825,
+                                     body=f"<code>{esc(frame[:200])}</code>", freq_mhz=145.825,
                                      priority=self.priority)
                 self.emit(ev)
         self.run_tool_lines(shell_pipeline(pipeline), stop_event, duration_s, on_line,
                             name="iss-aprs", log_name="iss")
         return count["n"] > 0
 
-    def _no_signal(self, p):
+    def _no_signal(self, p, tool_failed: bool):
+        key = "iss.tool_failed" if tool_failed else "iss.no_signal"
         ev = self.make_event(
-            t("evt.iss_pass"), summary=t("iss.no_signal_summary", el=f"{p.max_elevation:.0f}"),
-            body=t("iss.no_signal_body"),
+            t("evt.iss_pass"), summary=t(f"{key}_summary", el=f"{p.max_elevation:.0f}"),
+            body=t(f"{key}_body"),
             freq_mhz=145.800, priority=6, time_utc=p.rise, duration_s=p.duration_s)
         self.emit(ev)

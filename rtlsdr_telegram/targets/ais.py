@@ -12,13 +12,15 @@ raise an EMERGENCY alarm.
 from __future__ import annotations
 
 import json
+import statistics
 import threading
 import time
 
-from ..events import Category, PRIO_EMERGENCY, PRIO_IMPORTANT
+from ..events import Category, PRIO_EMERGENCY, PRIO_IMPORTANT, esc
 from ..geo import haversine_km, bearing_deg, compass
 from ..i18n import t
 from .base import TargetBase
+from .tally import tally
 
 SHIPTYPE_KEYS = {
     30: "st.fishing", 31: "st.tug", 32: "st.tug", 33: "st.dredging", 34: "st.diving",
@@ -73,12 +75,19 @@ class AISTarget(TargetBase):
     def _run_catcher(self, stop_event, secs):
         binary = self.cfg.which("AIS-catcher")
         gain = self.sdr.tool_gain(self.conf.get("gain", "auto"), 162.0e6, stop_event)
-        cmd = [binary, f"-d:{self.sdr.device_index}", "-o", "5", "-q"]
+        # -M D adds the signal power and frequency error of every message.
+        # Never add -q: it means "-o 0" and switches the JSON output off again.
+        cmd = [binary, f"-d:{self.sdr.device_index}", "-o", "5", "-M", "D"]
         if self.sdr.ppm:
             cmd += ["-p", str(self.sdr.ppm)]
         if not self.sdr.is_auto_gain(gain):
             cmd += ["-gr", "TUNER", str(gain)]
+        self._messages = 0
+        self._quality: dict[str, list[float]] = {"ppm": [], "signalpower": []}
         self.run_tool_lines(cmd, stop_event, secs, self._on_json, name="AIS-catcher", log_name="aiscatcher")
+        ppm, power = (f"{statistics.median(v):+.1f}" if v else "—" for v in self._quality.values())
+        self.log.info("%d messages, median frequency error %s ppm, median power %s dB", self._messages, ppm, power)
+        tally(self.st, "ais_messages", self._messages, keep="sum")      # 0 counts too: silence must be visible
 
     # -------------------------------------------------------------- parsing
     def _on_json(self, line: str):
@@ -92,6 +101,10 @@ class AISTarget(TargetBase):
         mmsi = d.get("mmsi")
         if not mmsi:
             return
+        self._messages += 1
+        for k, values in self._quality.items():
+            if isinstance(d.get(k), (int, float)):
+                values.append(d[k])
         mmsi = str(mmsi)
         rec = self._slot.get(mmsi)
         first = rec is None
@@ -139,8 +152,9 @@ class AISTarget(TargetBase):
         return f"{float(rec['lat']):.4f}, {float(rec['lon']):.4f} ({rec['dist']:.1f} km {compass(rec['brg'])})"
 
     def _emit_ship(self, mmsi, rec, near: bool):
-        body = [f"{t('ais.mmsi')}: <code>{mmsi}</code>", f"{t('ais.vessel')}: {rec.get('name') or '—'}",
-                f"{t('ais.callsign')}: {rec.get('callsign') or '—'}", f"{t('ais.type')}: {shiptype_name(rec.get('type'))}"]
+        body = [f"{t('ais.mmsi')}: <code>{esc(mmsi)}</code>", f"{t('ais.vessel')}: {esc(rec.get('name') or '—')}",
+                f"{t('ais.callsign')}: {esc(rec.get('callsign') or '—')}",
+                f"{t('ais.type')}: {shiptype_name(rec.get('type'))}"]
         if rec.get("speed") is not None:
             body.append(f"{t('ais.speed')}: {rec['speed']} kn")
         if rec.get("course") is not None:
@@ -149,9 +163,9 @@ class AISTarget(TargetBase):
             except (TypeError, ValueError):
                 pass
         if rec.get("status"):
-            body.append(f"{t('ais.status')}: {rec['status']}")
+            body.append(f"{t('ais.status')}: {esc(rec['status'])}")
         if rec.get("dest"):
-            body.append(f"{t('ais.dest')}: {rec['dest']}")
+            body.append(f"{t('ais.dest')}: {esc(rec['dest'])}")
         what = t("ais.nearby") if near else t("ais.new")
         summary = f"{what} {rec.get('name') or mmsi}" + (f" — {rec['dist']:.1f} km" if rec.get("dist") is not None else "")
         ev = self.make_event(self.display_name(), summary=summary, body="\n".join(body), freq_mhz=161.975,
@@ -183,9 +197,9 @@ class AISTarget(TargetBase):
                           key=lambda x: x[1]["dist"])
         lines = []
         for m, r in with_pos[: int(self.conf.get("summary_list_max", 12))]:
-            nm = (r.get("name") or m)[:18]
+            nm = esc(f"{(r.get('name') or m)[:18]:<18}")
             sp = f"{float(r['speed']):.0f} kn" if r.get("speed") is not None else "—"
-            lines.append(f"• {nm:<18} {shiptype_name(r.get('type'))[:10]:<10} {r['dist']:5.1f} km {compass(r['brg'])} {sp}"
+            lines.append(f"• {nm} {shiptype_name(r.get('type'))[:10]:<10} {r['dist']:5.1f} km {compass(r['brg'])} {sp}"
                          + ("  🆕" if r.get("new") else ""))
         more = len(slot) - len(lines)
         body = [t("ais.total", n=len(slot), new=new_n, pos=len(with_pos)),

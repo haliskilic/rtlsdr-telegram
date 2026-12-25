@@ -76,15 +76,11 @@ class GSMTarget(TargetBase):
         arfcn, freq, cid, lac, mcc, mnc, pwr = m.groups()
         op = OPERATORS.get((mcc, mnc), f"MCC {mcc}/MNC {mnc}")
         key = f"{mcc}-{mnc}-{lac}-{cid}"
-        is_new, _, count = self.registry_touch(
-            "gsm_cell", key, {"arfcn": arfcn, "freq": freq, "op": op, "pwr": pwr})
-        # changed ARFCN detection
+        # changed ARFCN detection: read the old value before it is overwritten
         prev = self.st.registry_get("gsm_cell", key)
-        changed = False
-        if prev and prev["count"] > 1:
-            pdata = prev["data"]
-            if pdata.get("arfcn") != arfcn:
-                changed = True
+        is_new, _, _ = self.registry_touch(
+            "gsm_cell", key, {"arfcn": arfcn, "freq": freq, "op": op, "pwr": pwr})
+        changed = prev is not None and prev["data"].get("arfcn") != arfcn
         if not is_new and not (changed and self.conf.get("report_changed", True)):
             return
         body = [f"{t('gsm.operator')}: {op}", f"{t('gsm.cid')}: {cid}", f"{t('gsm.lac')}: {lac}",

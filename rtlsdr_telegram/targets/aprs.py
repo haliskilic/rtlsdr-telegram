@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import threading
 
-from ..events import Category
+from ..events import Category, esc
 from ..geo import haversine_km, bearing_deg, compass
 from ..i18n import t
 from ..proc import shell_pipeline
@@ -115,12 +115,12 @@ class APRSTarget(TargetBase):
             dist = haversine_km(slat, slon, lat, lon)
             loc_txt = f"{lat:.4f}, {lon:.4f} ({dist:.1f} km {compass(bearing_deg(slat, slon, lat, lon))})"
 
-        body = [f"{t('aprs.callsign')}: {src}"]
+        body = [f"{t('aprs.callsign')}: {esc(src)}"]
         if comment:
-            body.append(f"{t('aprs.comment')}: {self._trim(comment)}")
+            body.append(f"{t('aprs.comment')}: {esc(self._trim(comment))}")
         if info:
-            body.append(info)
-        body.append(f"\n<code>{self._trim(frame, 200)}</code>")
+            body.append(esc(info))
+        body.append(f"\n<code>{esc(self._trim(frame, 200))}</code>")
         summary = (f"{t('aprs.new')} {src}" if is_new else f"{src}") + (f" — {dist:.0f} km" if dist is not None else "")
         ev = self.make_event(
             self.display_name(), summary=summary, body="\n".join(body),

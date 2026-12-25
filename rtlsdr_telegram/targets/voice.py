@@ -15,11 +15,12 @@ from __future__ import annotations
 import threading
 import time
 
-from ..events import Category, PRIO_IMPORTANT
+from ..events import Category, PRIO_IMPORTANT, esc
 from ..channel_maps import channel_name, describe
 from ..i18n import t
 from ..sdr.receiver import Channel
 from .base import TargetBase, audio_attachment
+from .tally import tally
 
 
 class VoiceTargetBase(TargetBase):
@@ -102,6 +103,8 @@ class VoiceTargetBase(TargetBase):
                 min_segment_s=float(self.conf.get("min_segment_s", 0.8)),
                 max_segment_s=float(self.conf.get("max_segment_s", 120)),
                 min_speech_score=float(self.conf.get("min_speech_score", 0.5)), prefix=self.KEY)
+            if self.audio.not_speech:
+                tally(self.st, "voice_rejected", self.audio.not_speech, keep="sum")
             for seg in segs:
                 n, _ = self._hits.get(i, (0, 0))
                 self._hits[i] = (n + 1, time.time())
@@ -117,7 +120,7 @@ class VoiceTargetBase(TargetBase):
         rec_id = self.st.add_recording(seg.start_utc.timestamp(), self.KEY, freq_mhz, cname,
                                        seg.duration_s, seg.final_path, snr, None)
         is_priority = self._is_priority(freq_mhz, cname)
-        body = [f"{t('voice.channel')}: {cname or '—'}",
+        body = [f"{t('voice.channel')}: {esc(cname or '—')}",
                 f"{t('voice.quality')}: {t('voice.q_' + seg.quality)} ({snr}, {self.MODE.upper()}, "
                 f"{seg.offset_hz / 1e3:+.1f} kHz)"]
         if seg.truncated:
